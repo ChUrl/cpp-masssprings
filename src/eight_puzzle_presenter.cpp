@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <cstdlib>
 #include <optional>
+#include <raygui.h>
 
 namespace
 {
@@ -113,12 +114,13 @@ auto eight_puzzle_presenter::draw_board(const puzzle_canvas& canvas, state_manag
 
             if (value != 0) {
                 const std::string text = std::to_string(value);
-                const int font_size = std::max(16, static_cast<int>(cell_bounds.height * 0.45f));
-                const int text_width = MeasureText(text.c_str(), font_size);
-                DrawText(text.c_str(),
-                         static_cast<int>(cell_bounds.x + (cell_bounds.width - text_width) * 0.5f),
-                         static_cast<int>(cell_bounds.y + (cell_bounds.height - font_size) * 0.5f),
-                         font_size, RAYWHITE);
+                const Font font = GuiGetFont();
+                const float font_size = std::max(16.0f, cell_bounds.height * 0.45f);
+                const Vector2 size = MeasureTextEx(font, text.c_str(), font_size, 1.0f);
+                DrawTextEx(font, text.c_str(),
+                           Vector2{cell_bounds.x + (cell_bounds.width - size.x) * 0.5f,
+                                   cell_bounds.y + (cell_bounds.height - size.y) * 0.5f},
+                           font_size, 1.0f, RAYWHITE);
             }
         }
     }
@@ -129,9 +131,6 @@ auto eight_puzzle_presenter::draw_puzzle_controls(puzzle_control_context& contex
                                                   input_handler& input) -> int
 {
     int current_row = row;
-
-    context.label(0, current_row, 2, 1, "WASD/arrows or click a tile.", color);
-    ++current_row;
 
     if (context.button(0, current_row, 1, 1, "Reset (F3)", color)) {
         state.edit_starting_state(model.solved_state());

@@ -1,5 +1,14 @@
 #include "memory_tracker.hpp"
 
+#ifndef MEMORY_TRACKER
+
+auto memory_tracker::get_snapshot() -> snapshot
+{
+    return {};
+}
+
+#else
+
 #include <atomic>
 #include <cstdint>
 #include <cstdlib>
@@ -228,3 +237,5 @@ void operator delete[](void* pointer, const std::align_val_t, const std::nothrow
 {
     release(pointer);
 }
+
+#endif // MEMORY_TRACKER

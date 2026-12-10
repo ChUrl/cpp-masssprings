@@ -3,8 +3,6 @@
 
 #include "state_model.hpp"
 
-#include <boost/unordered/unordered_flat_map.hpp>
-
 #include <array>
 #include <cstdint>
 #include <optional>
@@ -45,9 +43,11 @@ public:
     static constexpr std::uint64_t DEFAULT_START_CODE =
         eight_puzzle_detail::pack({8, 6, 7, 2, 5, 4, 3, 0, 1});
 
+    static constexpr size_t RANK_SPACE = 362'880; // 9!
+
 private:
     std::vector<std::uint64_t> states;
-    boost::unordered_flat_map<std::uint64_t, size_t> indices;
+    std::vector<std::uint32_t> rank_to_id;
 
 public:
     eight_puzzle_model();
@@ -83,6 +83,7 @@ public:
     [[nodiscard]] static auto is_solvable_code(std::uint64_t state) -> bool;
 
 private:
+    [[nodiscard]] static auto rank_code(std::uint64_t state) -> std::uint32_t;
     [[nodiscard]] static auto value_from_code(std::uint64_t state, int cell) -> int;
     [[nodiscard]] static auto blank_from_code(std::uint64_t state) -> int;
     [[nodiscard]] static auto swap_cells(std::uint64_t state, int first, int second)

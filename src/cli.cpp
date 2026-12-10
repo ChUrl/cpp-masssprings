@@ -46,12 +46,8 @@ auto phase_name(const puzzle_space_phase phase) -> const char*
         return "idle";
     case puzzle_space_phase::inventories:
         return "preparing";
-    case puzzle_space_phase::starting_positions:
-        return "starting-positions";
     case puzzle_space_phase::counting:
         return "counting";
-    case puzzle_space_phase::probing:
-        return "preparing-partitions";
     case puzzle_space_phase::exploring:
         return "exploring";
     case puzzle_space_phase::finishing:

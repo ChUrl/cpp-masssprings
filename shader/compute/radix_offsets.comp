@@ -1,6 +1,6 @@
 #version 430
 
-layout(local_size_x = 16, local_size_y = 1, local_size_z = 1) in;
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
 
 layout(std430, binding = 0) readonly buffer Histogram
 {
@@ -12,32 +12,67 @@ layout(std430, binding = 1) writeonly buffer Offsets
     uint offsets[];
 };
 
-uniform int blockCount;
+layout(std430, binding = 2) buffer BinTotals
+{
+    // [0..255]: per-bin totals (written by stage 0, scanned by stage 1 into bin_globals)
+    // [256..511]: exclusive global bin offsets (written by stage 1)
+    uint bin_data[];
+};
 
-shared uint totals[16];
+uniform int blockCount;
+uniform int stage;
+
+shared uint s_scan[256];
 
 void main()
 {
-    const uint bin = gl_LocalInvocationID.x;
+    const uint tid = gl_LocalInvocationID.x;
 
-    uint total = 0u;
-    for (int block = 0; block < blockCount; ++block) {
-        total += histogram[block * 16 + int(bin)];
-    }
-    totals[bin] = total;
-    barrier();
+    if (stage == 0) {
+        // 256 workgroups (one per 8-bit bin), scanning all blocks in parallel.
+        const uint bin = gl_WorkGroupID.x;
+        const uint total_blocks = uint(blockCount);
+        const uint base = bin * total_blocks;
+        const uint chunk = (total_blocks + 255u) / 256u;
+        const uint begin = tid * chunk;
+        const uint end = min(begin + chunk, total_blocks);
 
-    // Elements are ordered by bin, then by block, then by their position in the block. This
-    // offset layout makes the scatter pass stable without any global atomics.
-    uint global_prefix = 0u;
-    for (uint lower = 0u; lower < bin; ++lower) {
-        global_prefix += totals[lower];
-    }
+        uint local_sum = 0u;
+        for (uint i = begin; i < end; ++i) {
+            local_sum += histogram[base + i];
+        }
+        s_scan[tid] = local_sum;
+        barrier();
 
-    uint running = global_prefix;
-    for (int block = 0; block < blockCount; ++block) {
-        const uint value = histogram[block * 16 + int(bin)];
-        offsets[block * 16 + int(bin)] = running;
-        running += value;
+        for (uint offset = 1u; offset < 256u; offset <<= 1u) {
+            const uint v = (tid >= offset) ? s_scan[tid - offset] : 0u;
+            barrier();
+            s_scan[tid] += v;
+            barrier();
+        }
+
+        if (tid == 255u) {
+            bin_data[bin] = s_scan[255u];
+        }
+
+        uint prefix = (tid > 0u) ? s_scan[tid - 1u] : 0u;
+        for (uint i = begin; i < end; ++i) {
+            const uint c = histogram[base + i];
+            offsets[base + i] = prefix;
+            prefix += c;
+        }
+    } else {
+        // 1 workgroup of 256 threads computes the global exclusive prefix over the 256 bin totals.
+        s_scan[tid] = bin_data[tid];
+        barrier();
+
+        for (uint offset = 1u; offset < 256u; offset <<= 1u) {
+            const uint v = (tid >= offset) ? s_scan[tid - offset] : 0u;
+            barrier();
+            s_scan[tid] += v;
+            barrier();
+        }
+
+        bin_data[256u + tid] = (tid > 0u) ? s_scan[tid - 1u] : 0u;
     }
 }

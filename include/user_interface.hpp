@@ -56,15 +56,7 @@ private:
     public:
         auto update_bounds(int _x, int _y, int _width, int _height, int _columns, int _rows)
             -> void;
-        auto update_bounds(int _x, int _y, int _width, int _height) -> void;
-        auto update_bounds(int _x, int _y) -> void;
-
-        [[nodiscard]] auto bounds() const -> Rectangle;
         [[nodiscard]] auto bounds(int _x, int _y, int _width, int _height) const -> Rectangle;
-
-        [[nodiscard]] auto square_bounds() const -> Rectangle;
-        [[nodiscard]] auto square_bounds(int _x, int _y, int _width, int _height) const
-            -> Rectangle;
     };
 
     struct style
@@ -137,17 +129,10 @@ private:
     size_t performance_head = 0;
     size_t performance_count = 0;
 
-    grid menu_grid =
-        grid(0, 0, GetScreenWidth(), COMPACT_MENU_HEIGHT, MENU_COLS, COMPACT_MENU_ROWS, MENU_PAD);
-    // Menu helpers draw into whichever grid is currently active (compact bar or controls panel).
-    mutable const grid* active_grid = &menu_grid;
-
-    grid graph_overlay_grid = grid(right_pane_x(), COMPACT_MENU_HEIGHT, 200, 100, 1, 4, MENU_PAD);
-
-    grid debug_overlay_grid = grid(right_pane_x(), GetScreenHeight() - 75, 200, 75, 1, 3, MENU_PAD);
+    mutable const grid* active_grid = nullptr;
+    mutable bool menu_slider_dragging = false;
 
     // Windows
-
     std::string message_title;
     std::string message_message;
     std::string yes_no_yes_label = "Yes";
@@ -176,7 +161,7 @@ public:
 private:
     static auto init() -> void;
 
-    static auto apply_color(style& style, Color color) -> void;
+    static auto apply_color(style& style, Color color, bool solid = false) -> void;
     static auto apply_text_color(style& style, Color color) -> void;
 
     static auto get_default_style() -> default_style;
@@ -187,10 +172,12 @@ private:
     [[nodiscard]] static auto popup_bounds() -> Rectangle;
 
     auto draw_button(Rectangle bounds, const std::string& label, Color color, bool enabled = true,
-                     int font_size = FONT_SIZE) const -> int;
+                     int font_size = FONT_SIZE, bool solid = false, bool ignore_modal = false) const
+        -> int;
 
     auto draw_menu_button(int x, int y, int width, int height, const std::string& label,
-                          Color color, bool enabled = true, int font_size = FONT_SIZE) const -> int;
+                          Color color, bool enabled = true, int font_size = FONT_SIZE,
+                          bool solid = false) const -> int;
 
     auto draw_toggle_slider(Rectangle bounds, const std::string& off_label,
                             const std::string& on_label, int* active, Color color,
@@ -214,12 +201,15 @@ private:
                           int min, int max, Color color, bool enabled = true,
                           int font_size = FONT_SIZE) const -> int;
 
-    auto draw_menu_enum_spinner(int x, int y, int width, int height, const std::string& label,
-                                const std::vector<std::string>& values, int* index, Color color,
-                                bool enabled = true) const -> int;
+    auto draw_enum_spinner(Rectangle bounds, const std::string& label,
+                           const std::vector<std::string>& values, int* index, Color color,
+                           bool enabled = true, int font_size = FONT_SIZE) const -> int;
 
     auto draw_progress(Rectangle bounds, const std::string& label, float fraction, Color color,
                        bool indeterminate = false) const -> void;
+
+    auto draw_status_box(Rectangle bounds, const std::string& text, Color text_color,
+                         int font_size = FONT_SIZE) const -> void;
 
     auto draw_overlay_panel(Rectangle bounds) const -> void;
     auto draw_overlay_text(const std::string& text, int x, int y, Color color,
@@ -248,10 +238,9 @@ private:
                bool enabled = true) -> void override;
 
     // Different menu sections
-    auto draw_menu_header(Color color) const -> void;
-    auto draw_graph_info(Color color, int row) const -> int;
-    auto draw_graph_controls(Color color, int row) const -> int;
-    auto draw_camera_controls(Color color, int row) const -> int;
+    auto draw_graph_info(int row) const -> int;
+    auto draw_graph_controls(int row) const -> int;
+    auto draw_camera_controls(int row) const -> int;
 
 public:
     static auto get_background_color() -> Color;

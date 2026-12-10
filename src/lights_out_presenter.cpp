@@ -138,15 +138,17 @@ auto lights_out_presenter::draw_puzzle_controls(puzzle_control_context& context,
                                                 const Color color, state_manager& state,
                                                 input_handler& input) -> int
 {
-    const bool has_navigation = state.has_distances() || state.has_history() ||
-        state.get_current_index() != state.get_starting_index();
-    int next_row = draw_graph_navigation(context, row, color, state, input);
-    if (!has_navigation) {
-        context.label(0, next_row, 2, 1, "Populate graph (G) for navigation.", GRAY);
-        ++next_row;
-    }
+    int current_row = row;
 
-    return next_row;
+    if (context.button(0, current_row, 1, 1, "Reset (F3)", color)) {
+        state.edit_starting_state(model.solved_state());
+    }
+    if (context.button(1, current_row, 1, 1, "Random (F2)", color)) {
+        state.edit_starting_state(model.random_state());
+    }
+    ++current_row;
+
+    return draw_graph_navigation(context, current_row, color, state, input);
 }
 
 auto lights_out_presenter::draw_edit_controls(puzzle_control_context&, const int row, Color,

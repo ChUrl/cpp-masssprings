@@ -7,68 +7,46 @@
 #include <raymath.h>
 
 #include <array>
-#include <cstdint>
+#include <cstddef>
 #include <string>
 
-// GPU-resident octree built from the packed Morton order produced by gpu_physics::sort_morton.
-// Leaves and internal nodes are built with compute shaders; no tree data is read back to the CPU
-// during normal operation. Internal node order is arbitrary (the repulsion traversal only follows
-// child indices), which lets the hierarchy use atomic hash tables instead of prefix scans.
+struct gpu_buffer
+{
+    unsigned int id = 0;
+    size_t capacity = 0;
+};
+
+// GPU-resident Karras (2012) binary radix tree (LBVH) with tight AABBs and stackless escape ropes.
+// Built in 4 compute dispatches directly from the Morton-sorted uvec2 buffer; root is always 0.
 class gpu_octree
 {
 private:
-    unsigned int resolve_program = 0;
     unsigned int leaves_program = 0;
-    unsigned int clear_program = 0;
-    unsigned int insert_program = 0;
-    unsigned int finalize_program = 0;
-    unsigned int advance_program = 0;
+    unsigned int topology_program = 0;
+    unsigned int ropes_program = 0;
+    unsigned int propagate_program = 0;
 
-    unsigned int nodes_buffer = 0;
-    unsigned int children_buffer = 0;
-    unsigned int order_buffer = 0;
-    unsigned int refs_a_buffer = 0;
-    unsigned int refs_b_buffer = 0;
-    unsigned int hash_entries_buffer = 0;
-    unsigned int records_buffer = 0;
-    unsigned int counters_buffer = 0;
+    gpu_buffer nodes_buffer;
+    gpu_buffer order_buffer;
+    gpu_buffer boxes_buffer;
+    gpu_buffer parents_buffer;
+    gpu_buffer visited_buffer;
+    std::array<gpu_buffer, 2> center_staging{};
+    std::array<void*, 2> center_fences{};
+    int center_slot = 0;
 
-    size_t nodes_capacity = 0;
-    size_t children_capacity = 0;
-    size_t order_capacity = 0;
-    size_t refs_a_capacity = 0;
-    size_t refs_b_capacity = 0;
-    size_t hash_capacity = 0;
-    size_t records_capacity = 0;
-    size_t counters_capacity = 0;
-
-    int resolve_count = -1;
     int leaves_count = -1;
-    int leaves_depth = -1;
-    int leaves_extent = -1;
     int leaves_mass = -1;
-
-    int clear_hash_size = -1;
-
-    int insert_current_depth = -1;
-    int insert_hash_mask = -1;
-
-    int finalize_hash_size = -1;
-    int finalize_current_depth = -1;
-    int finalize_root_extent = -1;
+    int topology_count = -1;
+    int ropes_node_count = -1;
+    int propagate_count = -1;
 
     std::string error;
 
     size_t node_count_ = 0;
     size_t child_count_ = 0;
-    int root_ = 0;
     Vector3 center_ = Vector3Zero();
-    int depth_ = 8;
     std::array<float, 6> stage_ms_{};
-
-    auto compile_program(const std::string& path, unsigned int& program) -> bool;
-    auto ensure_buffer(unsigned int& buffer, size_t& capacity, size_t bytes) -> void;
-    auto dispatch(unsigned int program, unsigned int count) -> void;
 
 public:
     gpu_octree() = default;
@@ -82,26 +60,19 @@ public:
     auto init(const std::string& shader_dir) -> bool;
     auto shutdown() -> void;
 
-    // Builds leaves + hierarchy. `sorted_buffer` is the packed uvec2 [mass_id, code] buffer from
-    // gpu_physics::sort_morton; `positions_buffer` is the matching snapshot.
+    // Builds the LBVH (leaves, Karras topology, stackless ropes, bottom-up AABB + mass/center).
     auto build(unsigned int sorted_buffer, unsigned int positions_buffer, size_t mass_count,
-               int depth, float root_extent, const simulation_settings& cfg) -> bool;
+               const simulation_settings& cfg) -> bool;
+
+    auto poll_stats() -> void;
 
     [[nodiscard]] auto nodes() const -> unsigned int
     {
-        return nodes_buffer;
-    }
-    [[nodiscard]] auto children() const -> unsigned int
-    {
-        return children_buffer;
+        return nodes_buffer.id;
     }
     [[nodiscard]] auto order() const -> unsigned int
     {
-        return order_buffer;
-    }
-    [[nodiscard]] auto root() const -> int
-    {
-        return root_;
+        return order_buffer.id;
     }
     [[nodiscard]] auto node_count() const -> size_t
     {
@@ -115,33 +86,24 @@ public:
     {
         return center_;
     }
-    auto set_center(const Vector3& center) -> void
-    {
-        center_ = center;
-    }
-    [[nodiscard]] auto depth() const -> int
-    {
-        return depth_;
-    }
     [[nodiscard]] auto stage_ms() const -> const std::array<float, 6>&
     {
         return stage_ms_;
     }
     [[nodiscard]] auto memory_bytes() const -> size_t
     {
-        return nodes_capacity + children_capacity + order_capacity + refs_a_capacity +
-            refs_b_capacity + hash_capacity + records_capacity + counters_capacity;
+        return nodes_buffer.capacity + order_buffer.capacity + boxes_buffer.capacity +
+            parents_buffer.capacity + visited_buffer.capacity + center_staging[0].capacity +
+            center_staging[1].capacity;
     }
-    auto set_prefix_stages(float bbox_ms, float morton_ms, float sort_ms) -> void
+    auto set_total_ms(const float total_ms) -> void
     {
-        stage_ms_[0] = bbox_ms;
-        stage_ms_[1] = morton_ms;
-        stage_ms_[2] = sort_ms;
+        stage_ms_ = {0.0f, 0.0f, 0.0f, 0.0f, total_ms, 0.0f};
     }
     [[nodiscard]] auto ok() const -> bool
     {
-        return resolve_program != 0 && leaves_program != 0 && clear_program != 0 &&
-            insert_program != 0 && finalize_program != 0 && advance_program != 0;
+        return leaves_program != 0 && topology_program != 0 && ropes_program != 0 &&
+            propagate_program != 0;
     }
     [[nodiscard]] auto error_message() const -> const std::string&
     {

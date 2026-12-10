@@ -1,0 +1,89 @@
+#version 430
+
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+struct Node
+{
+    vec3 center;
+    float mass_total;
+    float size_sq;
+    int left;
+    int right;
+    int skip;
+};
+
+struct Box
+{
+    vec4 bmin;
+    vec4 bmax;
+};
+
+layout(std430, binding = 0) readonly buffer Sorted
+{
+    // x = Morton code, y = mass id
+    uvec2 sorted[];
+};
+
+layout(std430, binding = 1) readonly buffer Positions
+{
+    vec4 positions[];
+};
+
+layout(std430, binding = 2) writeonly buffer Nodes
+{
+    Node nodes[];
+};
+
+layout(std430, binding = 3) writeonly buffer Order
+{
+    uint order[];
+};
+
+layout(std430, binding = 4) writeonly buffer Boxes
+{
+    Box boxes[];
+};
+
+layout(std430, binding = 5) writeonly buffer Parents
+{
+    int parents[];
+};
+
+layout(std430, binding = 6) writeonly buffer Visited
+{
+    uint visited[];
+};
+
+uniform int count;
+uniform float mass;
+
+void main()
+{
+    const uint i = gl_GlobalInvocationID.x;
+    if (i >= uint(count)) {
+        return;
+    }
+
+    const uint id = sorted[i].y;
+    const vec3 pos = positions[id].xyz;
+    const uint leaf_idx = uint(count - 1) + i;
+
+    Node leaf;
+    leaf.center = pos;
+    leaf.mass_total = mass;
+    leaf.size_sq = 0.0;
+    leaf.left = -1;
+    leaf.right = -1;
+    leaf.skip = -1;
+    nodes[leaf_idx] = leaf;
+
+    order[i] = id;
+    boxes[leaf_idx] = Box(vec4(pos, 0.0), vec4(pos, 0.0));
+
+    if (i < uint(count - 1)) {
+        visited[i] = 0u;
+    }
+    if (i == 0u) {
+        parents[0] = -1;
+    }
+}

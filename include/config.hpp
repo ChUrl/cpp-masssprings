@@ -26,23 +26,18 @@ using threadpool = std::optional<BS::thread_pool<>*>;
 #endif
 
 // Window
-constexpr int INITIAL_WIDTH = 600;
-constexpr int INITIAL_HEIGHT = 600;
-constexpr int MENU_HEIGHT = 300;
-constexpr int POPUP_WIDTH = 450;
-constexpr int POPUP_HEIGHT = 150;
+constexpr int INITIAL_WIDTH = 1280;
+constexpr int INITIAL_HEIGHT = 760;
+constexpr int POPUP_WIDTH = 480;
+constexpr int POPUP_HEIGHT = 172;
 
-// Menu
+// Menu & Controls
 constexpr int MENU_PAD = 5;
-constexpr int BUTTON_PAD = 12;
-constexpr int MENU_ROWS = 7;
-constexpr int MENU_COLS = 3;
-constexpr int MENU_ROW_HEIGHT = MENU_HEIGHT / MENU_ROWS;
-// Only two rows stay visible; the rest are shown as an overlay over the graph/board.
-constexpr int COMPACT_MENU_ROWS = 2;
-constexpr int COMPACT_MENU_HEIGHT = MENU_ROW_HEIGHT * COMPACT_MENU_ROWS;
+constexpr int BUTTON_PAD = 10;
+constexpr int MENU_ROW_HEIGHT = 36;
+constexpr int COMPACT_MENU_HEIGHT = 46;
 constexpr const char* FONT = "fonts/SpaceMono.ttf";
-constexpr int FONT_SIZE = 26;
+constexpr int FONT_SIZE = 24;
 
 // Camera Controls
 constexpr float CAMERA_FOV = 90.0;

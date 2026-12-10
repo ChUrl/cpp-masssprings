@@ -83,36 +83,10 @@ auto run_parallel(threadpool pool, const size_t count, const std::function<void(
     }
 }
 
-class union_find
-{
-public:
-    explicit union_find(const size_t count) : parent_(count)
-    {
-        std::iota(parent_.begin(), parent_.end(), u32{0});
-    }
-
-    auto find(u32 value) -> u32
-    {
-        while (parent_[value] != value) {
-            parent_[value] = parent_[parent_[value]];
-            value = parent_[value];
-        }
-        return value;
-    }
-
-    auto parent() -> std::vector<u32>&
-    {
-        return parent_;
-    }
-
-private:
-    std::vector<u32> parent_;
-};
-
 struct phase_times
 {
     std::atomic<std::int64_t> enumerate{0};
-    std::atomic<std::int64_t> union_find{0};
+    std::atomic<std::int64_t> index{0};
     std::atomic<std::int64_t> components{0};
     std::atomic<std::int64_t> bfs{0};
     std::atomic<std::int64_t> aggregate{0};
@@ -129,7 +103,6 @@ struct explore_shared
     std::atomic<size_t>& done;
     std::atomic<size_t>& winnable;
     std::atomic<size_t>& unwinnable;
-    std::atomic<size_t>& found;
     std::atomic<bool>& cancelled;
     puzzle_space_progress& progress;
     std::atomic<size_t>& work;       // in thirds of a placement
@@ -262,14 +235,14 @@ auto report_index_progress(void* raw, const size_t done, const size_t total) -> 
 }
 
 /**
- * Publishes the smooth progress counters. Each placement contributes three
- * work units: enumeration, union, and distance/aggregation. The displayed
+ * Publishes the smooth progress counters. Each placement contributes two
+ * work units: enumeration and exploration/aggregation. The displayed
  * placement count and the progress bar therefore advance inside a partition,
  * not only when it finishes.
  */
 auto publish_progress(explore_shared& shared) -> void
 {
-    const size_t done = shared.work.load(std::memory_order_relaxed) / 3;
+    const size_t done = shared.work.load(std::memory_order_relaxed) / 2;
     store_max(shared.progress.candidates_done, done);
     store_max(shared.progress.states_explored, shared.enumerated.load(std::memory_order_relaxed));
 
@@ -323,7 +296,7 @@ auto emit_placement(void* raw, const u8* key, const bool goal) -> void
 // ---------------------------------------------------------------------------
 
 constexpr size_t LARGE_PARTITION_THRESHOLD = 100'000;
-constexpr u32 UNION_CHUNK = 4096;
+constexpr u64 UNVISITED_STATE = ~u64{0};
 
 auto uf_find_atomic(std::vector<u32>& parent, u32 value) -> u32
 {
@@ -362,228 +335,169 @@ auto uf_unite_atomic(std::vector<u32>& parent, u32 a, u32 b) -> void
     }
 }
 
-struct union_atomic_context
-{
-    const placement_table* table = nullptr;
-    std::vector<u32>* parent = nullptr;
-    u32 current = 0;
-    size_t missing = 0;
-};
-
-auto union_move_atomic(void* raw, const u8* key) -> void
-{
-    auto* context = static_cast<union_atomic_context*>(raw);
-    bool missing = false;
-    const u32 next = neighbour_id(*context->table, key, missing);
-    if (next == INVALID_INDEX) {
-        ++context->missing;
-        return;
-    }
-    uf_unite_atomic(*context->parent, context->current, next);
-}
-
 /**
- * Parallel move-union. Each worker claims chunks of states from an atomic
- * cursor; union-find itself is lock-free (atomic parent updates with path
- * halving).
+ * Goal-labeled multi-source BFS. Every visited state atomically records both its
+ * shortest distance to any goal (high 32 bits) and its seed component label
+ * (low 32 bits) in a single u64. Whenever an edge connects two differently
+ * labeled waves, their seed labels are united in `label_parent`. Unwinnable
+ * components are never touched at all.
  */
-auto parallel_union(explore_shared& shared, const placement_partition& partition,
-                    const placement_table& table, std::vector<u32>& parent,
-                    const size_t state_count, threadpool pool) -> size_t
+auto run_labeled_bfs(explore_shared& shared, const placement_partition& partition,
+                     const placement_table& table, std::vector<u64>& state_info,
+                     std::vector<u32>& label_parent, std::vector<u32> seeds, threadpool pool)
+    -> size_t
 {
-    if (!pool || !*pool || (*pool)->get_thread_count() < 2) {
-        return 0;
-    }
+    const bool use_parallel = pool && *pool && (*pool)->get_thread_count() >= 2;
+    const size_t max_workers = use_parallel ? (*pool)->get_thread_count() : 1;
 
-    std::atomic<u32> next{0};
+    std::vector<u32> frontier = std::move(seeds);
+    std::vector<std::vector<u32>> next_buffers(max_workers);
     std::atomic<size_t> missing{0};
-    const size_t workers = std::min(state_count, (*pool)->get_thread_count());
 
-    run_parallel(pool, workers,
-                 [&](size_t)
-                 {
-                     size_t local_missing = 0;
-                     size_t pending = 0;
-                     while (true) {
-                         if (shared.stop.stop_requested()) {
-                             shared.cancelled.store(true, std::memory_order_relaxed);
-                             break;
-                         }
-                         const u32 start = next.fetch_add(UNION_CHUNK, std::memory_order_relaxed);
-                         if (start >= state_count) {
-                             break;
-                         }
-                         const u32 end =
-                             static_cast<u32>(std::min<size_t>(state_count, start + UNION_CHUNK));
-                         for (u32 state = start; state < end; ++state) {
-                             union_atomic_context context{&table, &parent, state, 0};
-                             shared.space.for_each_move(partition, table.key(state),
-                                                        union_move_atomic, &context);
-                             local_missing += context.missing;
-                         }
-                         pending += end - start;
-                         if (pending >= 0x3fff) {
-                             shared.work.fetch_add(pending, std::memory_order_relaxed);
-                             pending = 0;
-                             publish_progress(shared);
-                         }
-                     }
-                     if (pending != 0) {
-                         shared.work.fetch_add(pending, std::memory_order_relaxed);
-                         publish_progress(shared);
-                     }
-                     if (local_missing != 0) {
-                         missing.fetch_add(local_missing, std::memory_order_relaxed);
-                     }
-                 });
+    shared.work.fetch_add(frontier.size(), std::memory_order_relaxed);
+    publish_progress(shared);
+
+    u32 level = 0;
+    while (!frontier.empty()) {
+        if (stop_requested(shared)) {
+            return missing.load(std::memory_order_relaxed);
+        }
+
+        const u32 next_distance = level + 1;
+        const u64 dist_bits = static_cast<u64>(next_distance) << 32;
+
+        if (use_parallel && frontier.size() >= 64) {
+            const size_t workers = std::min(max_workers, frontier.size());
+            for (size_t w = 0; w < workers; ++w) {
+                next_buffers[w].clear();
+            }
+
+            run_parallel(
+                pool, workers,
+                [&](const size_t worker)
+                {
+                    const size_t start = worker * frontier.size() / workers;
+                    const size_t end = (worker + 1) * frontier.size() / workers;
+                    std::vector<u32>& output = next_buffers[worker];
+                    size_t local_missing = 0;
+
+                    for (size_t i = start; i < end; ++i) {
+                        if (((i - start) & 0x3fff) == 0 && shared.stop.stop_requested()) {
+                            break;
+                        }
+                        const u32 state = frontier[i];
+                        const u32 my_label =
+                            uf_find_atomic(label_parent, static_cast<u32>(state_info[state]));
+                        const u64 desired = dist_bits | static_cast<u64>(my_label);
+
+                        shared.space.for_each_move(
+                            partition, table.key(state),
+                            [&](const u8* moved_key)
+                            {
+                                bool is_missing = false;
+                                const u32 next = neighbour_id(table, moved_key, is_missing);
+                                if (next == INVALID_INDEX) {
+                                    ++local_missing;
+                                    return;
+                                }
+                                std::atomic_ref<u64> slot(state_info[next]);
+                                u64 existing = slot.load(std::memory_order_relaxed);
+                                if (existing == UNVISITED_STATE) {
+                                    if (slot.compare_exchange_strong(existing, desired,
+                                                                     std::memory_order_relaxed)) {
+                                        output.push_back(next);
+                                        return;
+                                    }
+                                }
+                                const u32 other_label = static_cast<u32>(existing);
+                                if (other_label != my_label) {
+                                    uf_unite_atomic(label_parent, my_label, other_label);
+                                }
+                            });
+                    }
+                    if (local_missing != 0) {
+                        missing.fetch_add(local_missing, std::memory_order_relaxed);
+                    }
+                });
+
+            if (stop_requested(shared)) {
+                return missing.load(std::memory_order_relaxed);
+            }
+
+            size_t total_next = 0;
+            for (size_t w = 0; w < workers; ++w) {
+                total_next += next_buffers[w].size();
+            }
+            frontier.clear();
+            frontier.reserve(total_next);
+            for (size_t w = 0; w < workers; ++w) {
+                frontier.insert(frontier.end(), next_buffers[w].begin(), next_buffers[w].end());
+            }
+        } else {
+            std::vector<u32>& output = next_buffers[0];
+            output.clear();
+            size_t local_missing = 0;
+            for (size_t i = 0; i < frontier.size(); ++i) {
+                if ((i & 0x3fff) == 0 && stop_requested(shared)) {
+                    return missing.load(std::memory_order_relaxed);
+                }
+                const u32 state = frontier[i];
+                u32 my_label = static_cast<u32>(state_info[state]);
+                while (label_parent[my_label] != my_label) {
+                    label_parent[my_label] = label_parent[label_parent[my_label]];
+                    my_label = label_parent[my_label];
+                }
+                const u64 desired = dist_bits | static_cast<u64>(my_label);
+
+                shared.space.for_each_move(
+                    partition, table.key(state),
+                    [&](const u8* moved_key)
+                    {
+                        bool is_missing = false;
+                        const u32 next = neighbour_id(table, moved_key, is_missing);
+                        if (next == INVALID_INDEX) {
+                            ++local_missing;
+                            return;
+                        }
+                        const u64 existing = state_info[next];
+                        if (existing == UNVISITED_STATE) {
+                            state_info[next] = desired;
+                            output.push_back(next);
+                            return;
+                        }
+                        u32 other = static_cast<u32>(existing);
+                        if (other != my_label) {
+                            u32 a = my_label;
+                            while (label_parent[a] != a) {
+                                label_parent[a] = label_parent[label_parent[a]];
+                                a = label_parent[a];
+                            }
+                            while (label_parent[other] != other) {
+                                label_parent[other] = label_parent[label_parent[other]];
+                                other = label_parent[other];
+                            }
+                            if (a != other) {
+                                if (a < other) {
+                                    label_parent[other] = a;
+                                } else {
+                                    label_parent[a] = other;
+                                }
+                            }
+                        }
+                    });
+            }
+            if (local_missing != 0) {
+                missing.fetch_add(local_missing, std::memory_order_relaxed);
+            }
+            frontier.swap(output);
+        }
+
+        shared.work.fetch_add(frontier.size(), std::memory_order_relaxed);
+        publish_progress(shared);
+        ++level;
+    }
 
     return missing.load(std::memory_order_relaxed);
-}
-
-struct bfs_parallel_context
-{
-    const placement_table* table = nullptr;
-    std::vector<std::int32_t>* distances = nullptr;
-    std::vector<u32>* next = nullptr;
-    u32 current = 0;
-    std::int32_t next_distance = 0;
-};
-
-auto bfs_parallel_move(void* raw, const u8* key) -> void
-{
-    auto* context = static_cast<bfs_parallel_context*>(raw);
-    bool missing = false;
-    const u32 next = neighbour_id(*context->table, key, missing);
-    if (next == INVALID_INDEX) {
-        return;
-    }
-    std::atomic_ref<std::int32_t> distance((*context->distances)[next]);
-    std::int32_t expected = -1;
-    if (distance.compare_exchange_strong(expected, context->next_distance,
-                                         std::memory_order_relaxed)) {
-        context->next->push_back(next);
-    }
-}
-
-struct bfs_serial_context
-{
-    const placement_table* table = nullptr;
-    std::vector<std::int32_t>* distances = nullptr;
-    std::vector<u32>* next = nullptr;
-    std::int32_t next_distance = 0;
-};
-
-auto bfs_serial_move(void* raw, const u8* key) -> void
-{
-    auto* context = static_cast<bfs_serial_context*>(raw);
-    bool missing = false;
-    const u32 next = neighbour_id(*context->table, key, missing);
-    if (next == INVALID_INDEX) {
-        return;
-    }
-    if ((*context->distances)[next] < 0) {
-        (*context->distances)[next] = context->next_distance;
-        context->next->push_back(next);
-    }
-}
-
-/**
- * Level-synchronous multi-source BFS. Callers must check that the pool has at
- * least two workers and fall back to serial_bfs() otherwise.
- */
-auto parallel_bfs(explore_shared& shared, const placement_partition& partition,
-                  const placement_table& table, std::vector<std::int32_t>& distances,
-                  std::vector<u32> seeds, threadpool pool) -> void
-{
-    if (!pool || !*pool || (*pool)->get_thread_count() < 2) {
-        return;
-    }
-
-    const size_t max_workers = (*pool)->get_thread_count();
-    std::vector<u32> frontier = std::move(seeds);
-    std::vector<std::vector<u32>> next(max_workers);
-
-    shared.work.fetch_add(frontier.size(), std::memory_order_relaxed);
-    publish_progress(shared);
-
-    std::int32_t level = 0;
-    while (!frontier.empty()) {
-        if (stop_requested(shared)) {
-            return;
-        }
-
-        for (std::vector<u32>& buffer : next) {
-            buffer.clear();
-        }
-
-        const size_t workers = std::min(max_workers, frontier.size());
-        const std::int32_t next_distance = level + 1;
-        run_parallel(pool, workers,
-                     [&](const size_t worker)
-                     {
-                         std::vector<u32>& output = next[worker];
-                         size_t processed = 0;
-                         for (size_t i = worker; i < frontier.size(); i += workers) {
-                             if ((++processed & 0x3fff) == 0 && shared.stop.stop_requested()) {
-                                 break;
-                             }
-                             const u32 state = frontier[i];
-                             bfs_parallel_context context{&table, &distances, &output, state,
-                                                          next_distance};
-                             shared.space.for_each_move(partition, table.key(state),
-                                                        bfs_parallel_move, &context);
-                         }
-                     });
-
-        // A cancelled level must not pay for merging the partial frontier.
-        if (stop_requested(shared)) {
-            return;
-        }
-
-        frontier.clear();
-        for (const std::vector<u32>& buffer : next) {
-            frontier.insert(frontier.end(), buffer.begin(), buffer.end());
-        }
-        shared.work.fetch_add(frontier.size(), std::memory_order_relaxed);
-        publish_progress(shared);
-        ++level;
-    }
-}
-
-/**
- * Serial fallback with the same level-synchronous semantics, used when the pool
- * cannot provide enough workers.
- */
-auto serial_bfs(explore_shared& shared, const placement_partition& partition,
-                const placement_table& table, std::vector<std::int32_t>& distances,
-                std::vector<u32> seeds) -> void
-{
-    std::vector<u32> frontier = std::move(seeds);
-    std::vector<u32> next;
-
-    shared.work.fetch_add(frontier.size(), std::memory_order_relaxed);
-    publish_progress(shared);
-
-    std::int32_t level = 0;
-    while (!frontier.empty()) {
-        if (stop_requested(shared)) {
-            return;
-        }
-        next.clear();
-        const std::int32_t next_distance = level + 1;
-        for (size_t i = 0; i < frontier.size(); ++i) {
-            if ((i & 0x3fff) == 0 && stop_requested(shared)) {
-                return;
-            }
-            bfs_serial_context context{&table, &distances, &next, next_distance};
-            shared.space.for_each_move(partition, table.key(frontier[i]), bfs_serial_move,
-                                       &context);
-        }
-        frontier.swap(next);
-        shared.work.fetch_add(frontier.size(), std::memory_order_relaxed);
-        publish_progress(shared);
-        ++level;
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -600,35 +514,13 @@ inline auto bit_set(std::vector<u64>& bits, const size_t index) -> void
     bits[index >> 6] |= u64(1) << (index & 63);
 }
 
-struct keyed_state
+struct sweep_state
 {
     u32 id = 0;
     std::array<u8, 12> key{};
 };
 
-struct keyed_walk_context
-{
-    const placement_table* table = nullptr;
-    std::vector<u64>* seen = nullptr;
-    std::vector<keyed_state>* next = nullptr;
-    size_t bytes = 0;
-};
-
-auto visit_keyed(void* raw, const u8* key) -> void
-{
-    auto* context = static_cast<keyed_walk_context*>(raw);
-    const u32 id = context->table->lookup(key);
-    if (bit_test(*context->seen, id)) {
-        return;
-    }
-    bit_set(*context->seen, id);
-    keyed_state entry;
-    entry.id = id;
-    std::memcpy(entry.key.data(), key, context->bytes);
-    context->next->push_back(entry);
-}
-
-struct keyed_seed_context
+struct sweep_context
 {
     explore_shared& shared;
     const placement_partition& partition;
@@ -638,40 +530,36 @@ struct keyed_seed_context
     std::vector<puzzle_space_cluster>& local;
     size_t& visited;
     size_t bytes = 0;
+    size_t pending_work = 0;
     bool cancelled = false;
-    // Reused across the components of this partition: a component walk does not
-    // allocate its frontiers from scratch.
-    std::vector<keyed_state> frontier;
-    std::vector<keyed_state> next;
-    std::vector<keyed_state> component_goals;
+    // Reused across the components of this partition to avoid per-component allocations.
+    // Carrying keys inline keeps frontier reads sequential in L1 instead of chasing table.key().
+    std::vector<sweep_state> frontier;
+    std::vector<sweep_state> next;
+    std::vector<sweep_state> component_goals;
+    std::vector<u32> component_states;
 };
 
-auto explore_keyed(keyed_seed_context& context, const keyed_state& seed) -> void
+auto explore_component(sweep_context& context, const sweep_state& seed) -> void
 {
     explore_shared& shared = context.shared;
     const placement_partition& partition = context.partition;
     const placement_table& table = context.table;
     const size_t bytes = context.bytes;
 
-    std::vector<keyed_state>& frontier = context.frontier;
-    std::vector<keyed_state>& next = context.next;
-    std::vector<keyed_state>& component_goals = context.component_goals;
+    std::vector<sweep_state>& frontier = context.frontier;
+    std::vector<sweep_state>& next = context.next;
+    std::vector<sweep_state>& component_goals = context.component_goals;
+    std::vector<u32>& component_states = context.component_states;
     frontier.clear();
     next.clear();
     component_goals.clear();
+    component_states.clear();
     frontier.push_back(seed);
     bit_set(context.component_seen, seed.id);
 
-    size_t component_size = 0;
-    bool have_min = false;
-    std::array<u8, 12> min_key{};
-    std::array<u64, 4> min_repr{};
-
-    // Pass 1: discover the component and accumulate its size, canonical minimum
-    // and goal states. Keys travel with the frontier; there is no global key
-    // array. The seed is one of the goals, so the number of levels of this walk is
-    // an upper bound for the distance to the goal set. The walk stops with the
-    // last level still in `frontier`.
+    // Pass 1: discover the component and collect its members and goal states.
+    // Canonical state_repr() is deferred until the component clears min_moves.
     std::int32_t level = 0;
     while (!frontier.empty()) {
         next.clear();
@@ -680,22 +568,30 @@ auto explore_keyed(keyed_seed_context& context, const keyed_state& seed) -> void
                 context.cancelled = true;
                 return;
             }
-            const keyed_state& entry = frontier[i];
-            ++component_size;
+            const sweep_state& entry = frontier[i];
+            component_states.push_back(entry.id);
             if (shared.space.is_goal(entry.key.data())) {
                 component_goals.push_back(entry);
             }
-            const std::array<u64, 4> repr = shared.space.state_repr(partition, entry.key.data());
-            if (!have_min || placement_repr_less(repr, min_repr)) {
-                have_min = true;
-                min_key = entry.key;
-                min_repr = repr;
-            }
-            keyed_walk_context walk{&table, &context.component_seen, &next, bytes};
-            shared.space.for_each_move(partition, entry.key.data(), visit_keyed, &walk);
+            shared.space.for_each_move(partition, entry.key.data(),
+                                       [&](const u8* moved_key)
+                                       {
+                                           const u32 nb = table.lookup(moved_key);
+                                           if (!bit_test(context.component_seen, nb)) {
+                                               bit_set(context.component_seen, nb);
+                                               sweep_state child;
+                                               child.id = nb;
+                                               std::memcpy(child.key.data(), moved_key, bytes);
+                                               next.push_back(child);
+                                           }
+                                       });
         }
-        shared.work.fetch_add(frontier.size(), std::memory_order_relaxed);
-        publish_progress(shared);
+        context.pending_work += frontier.size();
+        if (context.pending_work >= 0x4000) {
+            shared.work.fetch_add(context.pending_work, std::memory_order_relaxed);
+            context.pending_work = 0;
+            publish_progress(shared);
+        }
         if (next.empty()) {
             break;
         }
@@ -703,6 +599,7 @@ auto explore_keyed(keyed_seed_context& context, const keyed_state& seed) -> void
         ++level;
     }
 
+    const size_t component_size = component_states.size();
     context.visited += component_size;
 
     // No state can be farther from the goal set than from the seed, so a component
@@ -715,7 +612,7 @@ auto explore_keyed(keyed_seed_context& context, const keyed_state& seed) -> void
     if (component_goals.size() > 1) {
         // Pass 2: multi-source level BFS from the goals of this component. It also
         // stops with the last level still in `frontier`.
-        for (const keyed_state& goal : component_goals) {
+        for (const sweep_state& goal : component_goals) {
             bit_set(context.distance_seen, goal.id);
         }
         frontier = component_goals;
@@ -728,12 +625,20 @@ auto explore_keyed(keyed_seed_context& context, const keyed_state& seed) -> void
                     context.cancelled = true;
                     return;
                 }
-                const keyed_state& entry = frontier[i];
-                keyed_walk_context walk{&table, &context.distance_seen, &next, bytes};
-                shared.space.for_each_move(partition, entry.key.data(), visit_keyed, &walk);
+                const sweep_state& entry = frontier[i];
+                shared.space.for_each_move(partition, entry.key.data(),
+                                           [&](const u8* moved_key)
+                                           {
+                                               const u32 nb = table.lookup(moved_key);
+                                               if (!bit_test(context.distance_seen, nb)) {
+                                                   bit_set(context.distance_seen, nb);
+                                                   sweep_state child;
+                                                   child.id = nb;
+                                                   std::memcpy(child.key.data(), moved_key, bytes);
+                                                   next.push_back(child);
+                                               }
+                                           });
             }
-            shared.work.fetch_add(frontier.size(), std::memory_order_relaxed);
-            publish_progress(shared);
             if (next.empty()) {
                 break;
             }
@@ -742,58 +647,62 @@ auto explore_keyed(keyed_seed_context& context, const keyed_state& seed) -> void
         }
     }
 
-    // The hardest state is the canonically smallest (by puzzle representation) of
-    // the states at the last level. Using the representation instead of the rank
-    // id keeps the result independent of the hash index layout and of the order in
-    // which states were enumerated.
-    bool have_hardest = false;
-    std::array<u8, 12> hardest_key{};
-    std::array<u64, 4> hardest_repr{};
-    for (const keyed_state& entry : frontier) {
-        const std::array<u64, 4> repr = shared.space.state_repr(partition, entry.key.data());
-        if (!have_hardest || placement_repr_less(repr, hardest_repr)) {
-            have_hardest = true;
-            hardest_key = entry.key;
+    if (max_distance < shared.config.min_moves || frontier.empty()) {
+        return;
+    }
+
+    // Only qualifying components pay for canonical state_repr() ordering.
+    u32 min_id = component_states[0];
+    std::array<u64, 4> min_repr = shared.space.state_repr(partition, table.key(min_id));
+    for (size_t i = 1; i < component_states.size(); ++i) {
+        const u32 id = component_states[i];
+        const std::array<u64, 4> repr = shared.space.state_repr(partition, table.key(id));
+        if (placement_repr_less(repr, min_repr)) {
+            min_id = id;
+            min_repr = repr;
+        }
+    }
+
+    const sweep_state* hardest = &frontier[0];
+    std::array<u64, 4> hardest_repr =
+        shared.space.state_repr(partition, hardest->key.data());
+    for (size_t i = 1; i < frontier.size(); ++i) {
+        const std::array<u64, 4> repr = shared.space.state_repr(partition, frontier[i].key.data());
+        if (placement_repr_less(repr, hardest_repr)) {
+            hardest = &frontier[i];
             hardest_repr = repr;
         }
     }
 
-    if (max_distance >= shared.config.min_moves && have_hardest) {
-        context.local.push_back(puzzle_space_cluster{
-            shared.space.to_puzzle(partition, min_key.data()),
-            shared.space.to_puzzle(partition, hardest_key.data()),
-            max_distance,
-            component_size,
-            partition.blocks,
-            partition.wall_pieces,
-        });
-    }
+    context.local.push_back(puzzle_space_cluster{
+        shared.space.to_puzzle(partition, table.key(min_id)),
+        shared.space.to_puzzle(partition, hardest->key.data()),
+        max_distance,
+        component_size,
+        partition.blocks,
+        partition.wall_pieces,
+    });
 }
 
 /**
- * Batch sweep without a global key array. The partition is enumerated a second
- * time (cheap, no insertion) and every unvisited goal starts a component walk
- * whose frontier carries the state keys.
+ * Serial component-by-component sweep for batch-mode partitions. Every
+ * unvisited goal starts a component walk carrying inline keys in the frontier.
  */
-auto sweep_keyed(explore_shared& shared, const placement_partition& partition,
-                 const placement_table& table, const std::vector<u32>& goals,
-                 const size_t state_count, std::vector<puzzle_space_cluster>& local,
-                 bool& cancelled) -> size_t
+auto sweep_components(explore_shared& shared, const placement_partition& partition,
+                      const placement_table& table, const std::vector<u32>& goals,
+                      const size_t state_count, std::vector<puzzle_space_cluster>& local,
+                      bool& cancelled) -> size_t
 {
     const size_t bit_words = (state_count + 63) / 64;
     std::vector<u64> component_seen(bit_words, 0);
     std::vector<u64> distance_seen(bit_words, 0);
     size_t visited = 0;
 
-    keyed_seed_context context{
-        shared,        partition, table,   component_seen,
-        distance_seen, local,     visited, shared.space.key_bytes(partition.blocks),
-        false,         {},        {},      {},
+    sweep_context context{
+        shared, partition, table, component_seen, distance_seen, local, visited,
+        shared.space.key_bytes(partition.blocks), 0, false, {}, {}, {}, {},
     };
 
-    // The goals were collected (and remapped to rank ids) while the index was
-    // built, so the partition is not enumerated a second time. Every goal starts
-    // one component walk; goals of an already visited component are skipped.
     for (const u32 goal : goals) {
         if (context.cancelled) {
             break;
@@ -801,10 +710,10 @@ auto sweep_keyed(explore_shared& shared, const placement_partition& partition,
         if (bit_test(context.component_seen, goal)) {
             continue;
         }
-        keyed_state seed;
+        sweep_state seed;
         seed.id = goal;
         std::memcpy(seed.key.data(), table.key(goal), context.bytes);
-        explore_keyed(context, seed);
+        explore_component(context, seed);
     }
     if (context.cancelled || shared.stop.stop_requested()) {
         shared.cancelled.store(true, std::memory_order_relaxed);
@@ -812,8 +721,9 @@ auto sweep_keyed(explore_shared& shared, const placement_partition& partition,
         return visited;
     }
 
-    // Unwinnable states are never visited by the goal-seeded sweep.
-    shared.work.fetch_add(2 * (state_count - visited), std::memory_order_relaxed);
+    // Flush any remaining work + unwinnable states (never visited by goal-seeded sweep).
+    shared.work.fetch_add(context.pending_work + (state_count - visited),
+                          std::memory_order_relaxed);
     publish_progress(shared);
     return visited;
 }
@@ -824,7 +734,7 @@ auto finish_partition(explore_shared& shared, std::vector<puzzle_space_cluster>&
     {
         std::lock_guard<std::mutex> lock(shared.result_mtx);
         shared.clusters.insert(shared.clusters.end(), local.begin(), local.end());
-        shared.found.fetch_add(local.size(), std::memory_order_relaxed);
+        shared.progress.clusters_found.store(shared.clusters.size(), std::memory_order_relaxed);
         shared.progress.result_bytes.store(
             shared.clusters.size() * (sizeof(puzzle_space_cluster) + 2 * sizeof(puzzle) + 32),
             std::memory_order_relaxed);
@@ -846,12 +756,7 @@ public:
     live_memory_guard(explore_shared& shared, const size_t states)
         : shared_(shared), states_(states), bytes_(states * shared.bytes_per_state)
     {
-        const size_t live =
-            shared_.progress.live_states.fetch_add(states_, std::memory_order_relaxed) + states_;
-        store_max(shared_.progress.peak_live_states, live);
-        store_max(shared_.progress.cache_states, live);
-        store_max(shared_.progress.max_active_states, live);
-
+        shared_.progress.live_states.fetch_add(states_, std::memory_order_relaxed);
         const size_t live_bytes =
             shared_.progress.cache_bytes.fetch_add(bytes_, std::memory_order_relaxed) + bytes_;
         store_max(shared_.progress.projected_peak_bytes, live_bytes * 11 / 10);
@@ -886,12 +791,13 @@ struct built_partition
 };
 
 /**
- * Enumerates a partition and builds its perfect hash index. The table is handed
- * back instead of being explored right away: index construction is the only
- * serial step of a partition, so the scheduler overlaps it with other work.
+ * Enumerates one partition into a fresh placement_table (collecting goals).
+ * Separated from index construction so a group of large partitions can be
+ * enumerated concurrently before each one runs its whole-pool parallel index
+ * build and BFS.
  */
-auto build_partition(explore_shared& shared, const size_t index, const size_t worker,
-                     const bool allow_parallel) -> std::unique_ptr<built_partition>
+auto enumerate_partition(explore_shared& shared, const size_t index, const bool allow_parallel)
+    -> std::unique_ptr<built_partition>
 {
     if (stop_requested(shared)) {
         return nullptr;
@@ -909,7 +815,7 @@ auto build_partition(explore_shared& shared, const size_t index, const size_t wo
     const bool board_full =
         shared.config.min_moves >= 1 && partition.area >= shared.space.free_cells(partition);
     if (!partition.has_goal || too_small || board_full) {
-        shared.work.fetch_add(partition.placements * 3, std::memory_order_relaxed);
+        shared.work.fetch_add(partition.placements * 2, std::memory_order_relaxed);
         shared.enumerated.fetch_add(partition.placements, std::memory_order_relaxed);
         publish_progress(shared);
 
@@ -925,12 +831,6 @@ auto build_partition(explore_shared& shared, const size_t index, const size_t wo
     auto built = std::make_unique<built_partition>(partition.placements, key_bytes);
     built->parallel = use_parallel;
     built->live = std::make_unique<live_memory_guard>(shared, partition.placements);
-    // The goal states of the partition are collected while its index is built and
-    // remapped to rank ids by build_index(), so neither exploration path has to
-    // enumerate the partition again just to find its seeds.
-    // Goal states are a fraction of the placements (about a fifth for the
-    // shipped rulesets); over-reserving avoids a reallocation in the middle of
-    // the enumeration, which would copy the ids collected so far.
     built->goals.reserve(std::max<size_t>(16, partition.placements / 4));
 
     const auto enumerate_start = clock_now();
@@ -956,29 +856,34 @@ auto build_partition(explore_shared& shared, const size_t index, const size_t wo
     if (built->state_count == 0) {
         return nullptr;
     }
+    return built;
+}
 
-    if (use_parallel) {
-        // Only the giant partitions are reported: the batch workers would
-        // otherwise overwrite the size with their much smaller partitions.
-        shared.progress.stage_partition_states.store(built->state_count, std::memory_order_relaxed);
+auto index_partition(explore_shared& shared, const size_t index, built_partition& built,
+                     const size_t worker, const threadpool pool) -> bool
+{
+    const placement_partition& partition = shared.space.partition(index);
+    if (built.parallel) {
+        shared.progress.stage_partition_states.store(built.state_count, std::memory_order_relaxed);
     }
+    const auto index_start = clock_now();
     bool index_built = false;
     {
         const stage_scope indexing(shared.progress, worker, puzzle_space_stage::indexing,
-                                   built->state_count);
+                                   built.state_count);
         index_progress_context index_progress{&shared.progress, worker};
-        index_built = built->table.build_index(&built->goals, shared.stop, report_index_progress,
-                                               &index_progress);
+        index_built = built.table.build_index(&built.goals, shared.stop, report_index_progress,
+                                              &index_progress, pool);
     }
+    add_time(shared.times.index, index_start);
     if (!index_built) {
-        if (stop_requested(shared)) {
-            return nullptr;
+        if (!stop_requested(shared)) {
+            warnln("Puzzle-space partition {} could not build its perfect hash index",
+                   partition.blocks);
         }
-        warnln("Puzzle-space partition {} could not build its perfect hash index",
-               partition.blocks);
-        return nullptr;
+        return false;
     }
-    return built;
+    return true;
 }
 
 /**
@@ -992,13 +897,12 @@ auto explore_partition(explore_shared& shared, const size_t index, built_partiti
     const size_t state_count = built.state_count;
 
     if (!built.parallel) {
-        // Batch-mode path: the MPHF and the goal ids are built, the sweep walks
-        // one component at a time and carries keys only through its frontiers.
+        // Batch-mode path: walk one component at a time from the collected goals.
         const auto sweep_start = clock_now();
         std::vector<puzzle_space_cluster> local;
         bool sweep_cancelled = false;
-        const size_t visited = sweep_keyed(shared, partition, built.table, built.goals, state_count,
-                                           local, sweep_cancelled);
+        const size_t visited = sweep_components(shared, partition, built.table, built.goals,
+                                                state_count, local, sweep_cancelled);
         add_time(shared.times.components, sweep_start);
         if (sweep_cancelled || shared.cancelled.load(std::memory_order_relaxed)) {
             return;
@@ -1007,330 +911,247 @@ auto explore_partition(explore_shared& shared, const size_t index, built_partiti
         return;
     }
 
-    // 1. Union every legal edge. The candidate set is closed under moves, so
-    //    every generated neighbour is a member of this partition.
-    const auto union_start = clock_now();
-    union_find sets(state_count);
-    const size_t missing =
-        parallel_union(shared, partition, built.table, sets.parent(), state_count, pool);
-    if (missing != 0) {
-        warnln("Puzzle-space partition {} had {} moves outside the placement set", partition.blocks,
-               missing);
-    }
-    add_time(shared.times.union_find, union_start);
-    if (shared.cancelled.load(std::memory_order_relaxed)) {
-        return;
-    }
-
-    // 2. Assign compact component ids in place.
-    const auto components_start = clock_now();
-    for (u32 state = 0; state < state_count; ++state) {
-        if ((state & 0x3fff) == 0 && stop_requested(shared)) {
-            return;
-        }
-        sets.parent()[state] = sets.find(state);
-    }
-    std::vector<u32> root_index(state_count, INVALID_INDEX);
-    u32 component_count = 0;
-    for (u32 state = 0; state < state_count; ++state) {
-        if ((state & 0x3fff) == 0 && stop_requested(shared)) {
-            return;
-        }
-        if (sets.parent()[state] == state) {
-            root_index[state] = component_count++;
-        }
-    }
-    for (u32 state = 0; state < state_count; ++state) {
-        if ((state & 0x3fff) == 0 && stop_requested(shared)) {
-            return;
-        }
-        sets.parent()[state] = root_index[sets.parent()[state]];
-    }
-    std::vector<u32>().swap(root_index);
-    add_time(shared.times.components, components_start);
-
-    // 3. Multi-source BFS from every goal state of the partition.
+    // 1. Goal-labeled multi-source BFS: computes shortest distance to any goal
+    //    AND connected component labels in a single pass while skipping all
+    //    unwinnable components.
     const auto bfs_start = clock_now();
-    std::vector<std::int32_t> distances(state_count, -1);
+    std::vector<u64> state_info(state_count, UNVISITED_STATE);
     std::vector<u32> seeds;
     seeds.reserve(built.goals.size());
     for (const u32 goal : built.goals) {
-        if (distances[goal] < 0) {
-            distances[goal] = 0;
+        if (state_info[goal] == UNVISITED_STATE) {
+            const auto label = static_cast<u32>(seeds.size());
+            state_info[goal] = static_cast<u64>(label);
             seeds.push_back(goal);
         }
     }
+    std::vector<u32> label_parent(seeds.size());
+    std::iota(label_parent.begin(), label_parent.end(), u32{0});
 
-    if (pool && *pool && (*pool)->get_thread_count() >= 2) {
-        parallel_bfs(shared, partition, built.table, distances, std::move(seeds), pool);
-    } else {
-        serial_bfs(shared, partition, built.table, distances, std::move(seeds));
+    const size_t missing = run_labeled_bfs(shared, partition, built.table, state_info, label_parent,
+                                           std::move(seeds), pool);
+    if (missing != 0) {
+        warnln("Puzzle-space partition {} had {} moves outside the placement set", partition.blocks,
+               missing);
     }
     if (shared.cancelled.load(std::memory_order_relaxed)) {
         return;
     }
     add_time(shared.times.bfs, bfs_start);
 
-    // 4. Aggregate components. The first pass collects size and hardness; the
-    //    second computes the canonical minimum only for components that will be
-    //    reported. Unvisited states (unwinnable components) contribute the
-    //    remaining third of their work here.
+    // 2. Flatten goal labels into compact component ids (over goals only, not all states).
+    const auto components_start = clock_now();
+    std::vector<u32> label_to_comp(label_parent.size(), INVALID_INDEX);
+    u32 component_count = 0;
+    for (u32 i = 0; i < label_parent.size(); ++i) {
+        u32 root = i;
+        while (label_parent[root] != root) {
+            root = label_parent[root];
+        }
+        label_parent[i] = root;
+        if (root == i) {
+            label_to_comp[i] = component_count++;
+        }
+    }
+    for (u32 i = 0; i < label_parent.size(); ++i) {
+        label_to_comp[i] = label_to_comp[label_parent[i]];
+    }
+    std::vector<u32>().swap(label_parent);
+    add_time(shared.times.components, components_start);
+
+    // 3. Parallel component aggregation: pass 3a collects size and max distance;
+    //    pass 3b computes canonical min/hardest only for qualifying components.
     const auto aggregate_start = clock_now();
-    std::vector<size_t> component_size(component_count, 0);
+    std::vector<u32> component_size(component_count, 0);
     std::vector<int> component_max(component_count, -1);
-    size_t unvisited_pending = 0;
-    size_t visited = 0;
+    std::atomic<size_t> visited_total{0};
     const stage_scope aggregating(shared.progress, worker, puzzle_space_stage::aggregating,
                                   state_count);
-    for (u32 state = 0; state < state_count; ++state) {
-        if ((state & 0x3fff) == 0) {
-            if (stop_requested(shared)) {
-                return;
+    const size_t agg_workers =
+        (pool && *pool && (*pool)->get_thread_count() >= 2) ? (*pool)->get_thread_count() : 1;
+
+    run_parallel(
+        pool, agg_workers,
+        [&](const size_t w)
+        {
+            const size_t start = w * state_count / agg_workers;
+            const size_t end = (w + 1) * state_count / agg_workers;
+            size_t local_visited = 0;
+            size_t local_unvisited = 0;
+
+            for (size_t state = start; state < end; ++state) {
+                if (((state - start) & 0x3fff) == 0) {
+                    if (shared.stop.stop_requested()) {
+                        shared.cancelled.store(true, std::memory_order_relaxed);
+                        return;
+                    }
+                    if (w == 0) {
+                        publish_stage(shared.progress, worker, puzzle_space_stage::aggregating,
+                                      stage_permille(state - start, end - start) / 2);
+                    }
+                }
+                const u64 info = state_info[state];
+                if (info == UNVISITED_STATE) {
+                    ++local_unvisited;
+                    if ((local_unvisited & 0x3fff) == 0) {
+                        shared.work.fetch_add(local_unvisited, std::memory_order_relaxed);
+                        local_unvisited = 0;
+                        publish_progress(shared);
+                    }
+                    continue;
+                }
+                ++local_visited;
+                const u32 comp = label_to_comp[static_cast<u32>(info)];
+                const int dist = static_cast<int>(info >> 32);
+                std::atomic_ref(component_size[comp]).fetch_add(1, std::memory_order_relaxed);
+                auto max_ref = std::atomic_ref(component_max[comp]);
+                int cur = max_ref.load(std::memory_order_relaxed);
+                while (cur < dist &&
+                       !max_ref.compare_exchange_weak(cur, dist, std::memory_order_relaxed)) {
+                }
             }
-            publish_stage(shared.progress, worker, puzzle_space_stage::aggregating,
-                          stage_permille(state, state_count));
-        }
-        const int distance = distances[state];
-        if (distance < 0) {
-            ++unvisited_pending;
-            if ((unvisited_pending & 0x3fff) == 0) {
-                shared.work.fetch_add(unvisited_pending, std::memory_order_relaxed);
-                unvisited_pending = 0;
+            if (local_unvisited != 0) {
+                shared.work.fetch_add(local_unvisited, std::memory_order_relaxed);
                 publish_progress(shared);
             }
-            continue;
-        }
-        ++visited;
-        const u32 component = sets.parent()[state];
-        ++component_size[component];
-        if (distance > component_max[component]) {
-            component_max[component] = distance;
-        }
+            if (local_visited != 0) {
+                visited_total.fetch_add(local_visited, std::memory_order_relaxed);
+            }
+        });
+    if (shared.cancelled.load(std::memory_order_relaxed) || stop_requested(shared)) {
+        return;
     }
-    if (unvisited_pending != 0) {
-        shared.work.fetch_add(unvisited_pending, std::memory_order_relaxed);
-        publish_progress(shared);
-    }
+    const size_t visited = visited_total.load(std::memory_order_relaxed);
     add_time(shared.times.aggregate, aggregate_start);
 
+    // Compact qualifying components so the parallel repr pass only allocates
+    // for components that actually pass min_moves.
     const auto repr_start = clock_now();
-    std::vector<u32> component_min(component_count, INVALID_INDEX);
-    std::vector<std::array<u64, 4>> component_min_repr(component_count);
-    std::vector<u32> component_hardest_canonical(component_count, INVALID_INDEX);
-    std::vector<std::array<u64, 4>> component_hardest_repr(component_count);
-    for (u32 state = 0; state < state_count; ++state) {
-        if ((state & 0x3fff) == 0) {
-            if (stop_requested(shared)) {
-                return;
+    std::vector<u32> comp_to_qual(component_count, INVALID_INDEX);
+    std::vector<u32> qual_to_comp;
+    for (u32 comp = 0; comp < component_count; ++comp) {
+        if (component_size[comp] > 0 && component_max[comp] >= shared.config.min_moves) {
+            comp_to_qual[comp] = static_cast<u32>(qual_to_comp.size());
+            qual_to_comp.push_back(comp);
+        }
+    }
+
+    std::vector<puzzle_space_cluster> local;
+    if (!qual_to_comp.empty()) {
+        const size_t qual_count = qual_to_comp.size();
+        struct qual_acc
+        {
+            std::vector<u32> min_state;
+            std::vector<std::array<u64, 4>> min_repr;
+            std::vector<u32> hardest_state;
+            std::vector<std::array<u64, 4>> hardest_repr;
+        };
+        std::vector<qual_acc> accs(agg_workers);
+        for (qual_acc& acc : accs) {
+            acc.min_state.assign(qual_count, INVALID_INDEX);
+            acc.min_repr.resize(qual_count);
+            acc.hardest_state.assign(qual_count, INVALID_INDEX);
+            acc.hardest_repr.resize(qual_count);
+        }
+
+        run_parallel(
+            pool, agg_workers,
+            [&](const size_t w)
+            {
+                const size_t start = w * state_count / agg_workers;
+                const size_t end = (w + 1) * state_count / agg_workers;
+                qual_acc& acc = accs[w];
+
+                for (size_t state = start; state < end; ++state) {
+                    if (((state - start) & 0x3fff) == 0) {
+                        if (shared.stop.stop_requested()) {
+                            shared.cancelled.store(true, std::memory_order_relaxed);
+                            return;
+                        }
+                        if (w == 0) {
+                            publish_stage(shared.progress, worker, puzzle_space_stage::aggregating,
+                                          500 + stage_permille(state - start, end - start) / 2);
+                        }
+                    }
+                    const u64 info = state_info[state];
+                    if (info == UNVISITED_STATE) {
+                        continue;
+                    }
+                    const u32 comp = label_to_comp[static_cast<u32>(info)];
+                    const u32 q = comp_to_qual[comp];
+                    if (q == INVALID_INDEX) {
+                        continue;
+                    }
+                    const std::array<u64, 4> repr =
+                        shared.space.state_repr(partition, built.table.key(static_cast<u32>(state)));
+                    if (acc.min_state[q] == INVALID_INDEX ||
+                        placement_repr_less(repr, acc.min_repr[q])) {
+                        acc.min_state[q] = static_cast<u32>(state);
+                        acc.min_repr[q] = repr;
+                    }
+                    const int dist = static_cast<int>(info >> 32);
+                    if (dist == component_max[comp] &&
+                        (acc.hardest_state[q] == INVALID_INDEX ||
+                         placement_repr_less(repr, acc.hardest_repr[q]))) {
+                        acc.hardest_state[q] = static_cast<u32>(state);
+                        acc.hardest_repr[q] = repr;
+                    }
+                }
+            });
+        if (shared.cancelled.load(std::memory_order_relaxed) || stop_requested(shared)) {
+            return;
+        }
+
+        local.reserve(qual_count);
+        for (size_t q = 0; q < qual_count; ++q) {
+            u32 best_min = INVALID_INDEX;
+            std::array<u64, 4> best_min_repr{};
+            u32 best_hardest = INVALID_INDEX;
+            std::array<u64, 4> best_hardest_repr{};
+            for (size_t w = 0; w < agg_workers; ++w) {
+                const qual_acc& acc = accs[w];
+                if (acc.min_state[q] != INVALID_INDEX &&
+                    (best_min == INVALID_INDEX ||
+                     placement_repr_less(acc.min_repr[q], best_min_repr))) {
+                    best_min = acc.min_state[q];
+                    best_min_repr = acc.min_repr[q];
+                }
+                if (acc.hardest_state[q] != INVALID_INDEX &&
+                    (best_hardest == INVALID_INDEX ||
+                     placement_repr_less(acc.hardest_repr[q], best_hardest_repr))) {
+                    best_hardest = acc.hardest_state[q];
+                    best_hardest_repr = acc.hardest_repr[q];
+                }
             }
-            publish_stage(shared.progress, worker, puzzle_space_stage::aggregating,
-                          stage_permille(state, state_count));
-        }
-        if (distances[state] < 0) {
-            continue;
-        }
-        const u32 component = sets.parent()[state];
-        if (component_max[component] < shared.config.min_moves) {
-            continue;
-        }
-        const std::array<u64, 4> repr = shared.space.state_repr(partition, built.table.key(state));
-        if (component_min[component] == INVALID_INDEX ||
-            placement_repr_less(repr, component_min_repr[component])) {
-            component_min[component] = state;
-            component_min_repr[component] = repr;
-        }
-        // Canonical hardest state: smallest representation at the component's
-        // maximum distance, independent of the index layout.
-        if (distances[state] == component_max[component] &&
-            (component_hardest_canonical[component] == INVALID_INDEX ||
-             placement_repr_less(repr, component_hardest_repr[component]))) {
-            component_hardest_canonical[component] = state;
-            component_hardest_repr[component] = repr;
+            const u32 comp = qual_to_comp[q];
+            local.push_back(puzzle_space_cluster{
+                shared.space.to_puzzle(partition, built.table.key(best_min)),
+                shared.space.to_puzzle(partition, built.table.key(best_hardest)),
+                component_max[comp],
+                component_size[comp],
+                partition.blocks,
+                partition.wall_pieces,
+            });
         }
     }
     add_time(shared.times.repr, repr_start);
 
-    std::vector<puzzle_space_cluster> local;
-    for (u32 component = 0; component < component_count; ++component) {
-        if (component_size[component] == 0 || component_max[component] < shared.config.min_moves) {
-            continue;
-        }
-        local.push_back(puzzle_space_cluster{
-            shared.space.to_puzzle(partition, built.table.key(component_min[component])),
-            shared.space.to_puzzle(partition,
-                                   built.table.key(component_hardest_canonical[component])),
-            component_max[component],
-            component_size[component],
-            partition.blocks,
-            partition.wall_pieces,
-        });
-    }
-
     finish_partition(shared, local, visited, state_count);
 }
 
-// Runs one partition end to end; used for the partitions of a batch.
-auto process_partition(explore_shared& shared, const size_t index, threadpool pool,
-                       const bool allow_parallel, const size_t worker) -> void
+// Runs one small/medium partition end to end on a single worker.
+auto process_partition_serial(explore_shared& shared, const size_t index, const size_t worker)
+    -> void
 {
     const active_partition_scope active(shared.progress.active_partitions);
-    std::unique_ptr<built_partition> built = build_partition(shared, index, worker, allow_parallel);
+    std::unique_ptr<built_partition> built = enumerate_partition(shared, index, false);
     if (!built) {
         return;
     }
-    explore_partition(shared, index, *built, pool, worker);
-}
-
-/**
- * Starts a batch of partitions on the pool and returns without waiting. Used to
- * keep the workers busy while the search thread builds the index of one giant
- * partition (the only step of a partition that cannot be parallelised).
- */
-auto submit_batch(explore_shared& shared, const std::vector<size_t>& parts, threadpool pool)
-    -> std::optional<BS::multi_future<void>>
-{
-    if (!pool || !*pool || parts.empty()) {
-        return std::nullopt;
-    }
-    const size_t workers = std::min(parts.size(), size_t((*pool)->get_thread_count()));
-    auto cursor = std::make_shared<std::atomic<size_t>>(0);
-    return (*pool)->submit_loop(
-        0, workers,
-        [&shared, &parts, cursor](const size_t slot)
-        {
-            while (true) {
-                const size_t i = cursor->fetch_add(1, std::memory_order_relaxed);
-                if (i >= parts.size()) {
-                    break;
-                }
-                process_partition(shared, parts[i], std::nullopt, false, slot);
-            }
-        },
-        0);
-}
-
-/**
- * Keeps the pool busy with the smallest remaining partitions while a giant
- * partition's serial index build runs on the search thread. Workers claim
- * partitions from the back of the queue (where the cheapest ones are) until the
- * range is exhausted or the build finishes; at most one partition per worker is
- * in flight, so the extra memory stays bounded by the pool size.
- */
-class helper_drain
-{
-public:
-    helper_drain(explore_shared& shared, const std::vector<size_t>& order, const size_t front,
-                 const size_t back, const size_t max_states, threadpool pool)
-        : shared_(shared), order_(order), limit_(back), next_(back)
-    {
-        // Only take partitions that fit the batch budget on their own; the rest
-        // are left for the front of the queue.
-        while (limit_ > front + 1 &&
-               shared.space.partition(order[limit_ - 1]).placements <= max_states) {
-            --limit_;
-        }
-        if (!pool || !*pool || limit_ >= back) {
-            return;
-        }
-        const size_t workers = (*pool)->get_thread_count();
-        future_ = (*pool)->submit_loop(
-            0, workers,
-            [this](const size_t slot)
-            {
-                while (!stop_.load(std::memory_order_relaxed)) {
-                    size_t index = next_.load(std::memory_order_relaxed);
-                    bool claimed = false;
-                    while (index > limit_) {
-                        if (next_.compare_exchange_weak(index, index - 1,
-                                                        std::memory_order_relaxed)) {
-                            claimed = true;
-                            break;
-                        }
-                    }
-                    if (!claimed) {
-                        break;
-                    }
-                    process_partition(shared_, order_[index - 1], std::nullopt, false, slot);
-                }
-            },
-            0);
-    }
-
-    helper_drain(const helper_drain&) = delete;
-    auto operator=(const helper_drain&) -> helper_drain& = delete;
-
-    // Stops the drain and waits for the claimed partitions; returns the new back
-    // index (everything at or above it has been processed).
-    auto finish() -> size_t
-    {
-        stop_.store(true, std::memory_order_relaxed);
-        if (future_) {
-            future_->wait();
-        }
-        return next_.load(std::memory_order_relaxed);
-    }
-
-private:
-    explore_shared& shared_;
-    const std::vector<size_t>& order_;
-    size_t limit_ = 0;
-    std::atomic<size_t> next_{0};
-    std::atomic<bool> stop_{false};
-    std::optional<BS::multi_future<void>> future_;
-};
-
-/**
- * Processes a batch: one partition per worker, each with the serial sweep. A
- * partition large enough for intra-partition parallelism is handed to the whole
- * pool on its own.
- */
-auto process_batch(explore_shared& shared, const std::vector<size_t>& batch, threadpool pool,
-                   const bool can_parallelize, const size_t thread_count) -> void
-{
-    std::vector<size_t> pending = batch; // already sorted by descending size
-    while (!pending.empty()) {
-        if (stop_requested(shared)) {
-            return;
-        }
-        if (pending.size() == 1) {
-            if (can_parallelize &&
-                shared.space.partition(pending.front()).placements >= LARGE_PARTITION_THRESHOLD) {
-                process_partition(shared, pending.front(), pool, true, thread_count);
-            } else {
-                run_parallel(
-                    pool, 1, [&](const size_t slot)
-                    { process_partition(shared, pending.front(), std::nullopt, false, slot); });
-            }
-            return;
-        }
-
-        const size_t largest = shared.space.partition(pending.front()).placements;
-        if (can_parallelize && pending.size() < thread_count / 2 && largest >= 1'000'000) {
-            // The largest partition needs the whole pool for its union/BFS, but
-            // its index build is serial. Run the rest of the batch on the pool
-            // while that build happens.
-            const size_t head = pending.front();
-            const std::vector<size_t> helpers(pending.begin() + 1, pending.end());
-            std::optional<BS::multi_future<void>> helpers_future;
-            if (!helpers.empty()) {
-                helpers_future = submit_batch(shared, helpers, pool);
-            }
-            const active_partition_scope active(shared.progress.active_partitions);
-            std::unique_ptr<built_partition> built =
-                build_partition(shared, head, thread_count, true);
-            if (helpers_future) {
-                helpers_future->wait();
-            }
-            if (built) {
-                explore_partition(shared, head, *built, pool, thread_count);
-            }
-            return;
-        }
-
-        run_parallel(pool, pending.size(), [&](const size_t slot)
-                     { process_partition(shared, pending[slot], std::nullopt, false, slot); });
+    if (!index_partition(shared, index, *built, worker, std::nullopt)) {
         return;
     }
+    explore_partition(shared, index, *built, std::nullopt, worker);
 }
 
 } // namespace
@@ -1557,7 +1378,6 @@ auto run_puzzle_space_search(const puzzle_space_config& config, puzzle_space_pro
     std::vector<placement_partition>& partitions = space.partitions();
     progress->inventories.store(partitions.size(), std::memory_order_relaxed);
     progress->wall_layouts.store(space.wall_layout_count(), std::memory_order_relaxed);
-    progress->starting_positions.store(0, std::memory_order_relaxed);
     progress->fixed_bytes.store(space.fixed_bytes(), std::memory_order_relaxed);
 
     traceln("Puzzle-space phase inventories: {} partitions, {} fixed bytes", partitions.size(),
@@ -1600,10 +1420,6 @@ auto run_puzzle_space_search(const puzzle_space_config& config, puzzle_space_pro
 
     progress->candidates_total.store(total_placements.load(std::memory_order_relaxed),
                                      std::memory_order_relaxed);
-    progress->probe_candidates.store(partitions.size(), std::memory_order_relaxed);
-    progress->probe_unique.store(partitions_with_goal.load(std::memory_order_relaxed),
-                                 std::memory_order_relaxed);
-    progress->probe_eta_seconds.store(0, std::memory_order_relaxed);
     progress->eta_seconds.store(0, std::memory_order_relaxed);
 
     traceln(
@@ -1662,14 +1478,8 @@ auto run_puzzle_space_search(const puzzle_space_config& config, puzzle_space_pro
     // The one-time estimate also seeds the projected peak until the observed
     // in-flight peak overtakes it.
     progress->cache_bytes.store(0, std::memory_order_relaxed);
-    progress->active_bytes.store(0, std::memory_order_relaxed);
-    progress->cache_states.store(0, std::memory_order_relaxed);
-    progress->max_active_states.store(0, std::memory_order_relaxed);
     progress->live_states.store(0, std::memory_order_relaxed);
-    progress->peak_live_states.store(0, std::memory_order_relaxed);
-    progress->probe_peak_bytes.store(estimated_peak, std::memory_order_relaxed);
     progress->projected_peak_bytes.store(estimated_peak, std::memory_order_relaxed);
-    progress->estimated_peak_bytes.store(estimated_peak, std::memory_order_relaxed);
 
     infoln("Puzzle-space search: {} partitions, {} placements, {} per state, projected peak {}",
            partitions.size(), format_count(total), format_memory(bytes_per_state),
@@ -1692,7 +1502,6 @@ auto run_puzzle_space_search(const puzzle_space_config& config, puzzle_space_pro
     std::atomic<size_t> done{0};
     std::atomic<size_t> winnable{0};
     std::atomic<size_t> unwinnable{0};
-    std::atomic<size_t> found{0};
     std::atomic<bool> explore_cancelled{false};
     std::atomic<size_t> work{0};
     std::atomic<size_t> enumerated{0};
@@ -1700,23 +1509,35 @@ auto run_puzzle_space_search(const puzzle_space_config& config, puzzle_space_pro
 
     explore_shared shared{
         space,     config,   token,      result_mtx,    clusters,
-        done,      winnable, unwinnable, found,         explore_cancelled,
+        done,      winnable, unwinnable, explore_cancelled,
         *progress, work,     enumerated, explore_start, times,
     };
     shared.bytes_per_state = bytes_per_state;
 
-    size_t front = 0;
-    size_t back = order.size();
-    while (front < back) {
-        if (stop_requested(shared)) {
-            break;
-        }
+    // Two-tier dynamic scheduling:
+    //  - Tier 1 (large partitions): enumerate a memory-budgeted group in parallel,
+    //    then run whole-pool parallel sharded index construction and parallel
+    //    goal-labeled BFS + aggregation on each partition, freeing immediately.
+    //  - Tier 2 (small/medium partitions): all workers dynamically drain the
+    //    remaining queue largest-first with zero batch barriers.
+    const size_t tier1_threshold = can_parallelize
+        ? std::min<size_t>(500'000, std::max<size_t>(LARGE_PARTITION_THRESHOLD,
+                                                     batch_budget / thread_count))
+        : std::numeric_limits<size_t>::max();
 
-        size_t end = front;
+    size_t split = 0;
+    while (split < order.size() && partitions[order[split]].placements >= tier1_threshold) {
+        ++split;
+    }
+
+    // Tier 1: large partitions (whole-pool parallel index + BFS + aggregation).
+    size_t pos = 0;
+    while (pos < split && !stop_requested(shared)) {
+        size_t end = pos;
         size_t sum = 0;
-        while (end < back) {
+        while (end < split) {
             const size_t placements = partitions[order[end]].placements;
-            if (end > front && sum + placements > batch_budget) {
+            if (end > pos && sum + placements > batch_budget) {
                 break;
             }
             sum += placements;
@@ -1725,39 +1546,67 @@ auto run_puzzle_space_search(const puzzle_space_config& config, puzzle_space_pro
                 break;
             }
         }
-        if (end == front) {
-            ++end;
-        }
 
-        const bool alone = end == front + 1;
-        if (!can_parallelize || !alone || sum <= batch_budget) {
-            // Normal batch: every partition gets its own worker, so the index
-            // builds of the whole batch run concurrently.
-            const std::vector<size_t> batch(order.begin() + static_cast<std::ptrdiff_t>(front),
-                                            order.begin() + static_cast<std::ptrdiff_t>(end));
-            process_batch(shared, batch, pool, can_parallelize, thread_count);
-            front = end;
-            continue;
-        }
-
-        // This partition alone exceeds the batch budget: its index build is
-        // serial, so keep the pool busy with the smallest remaining partitions
-        // for as long as the build takes.
-        const size_t head = order[front];
-        std::optional<helper_drain> drain;
-        drain.emplace(shared, order, front, back, batch_budget, pool);
-
+        const size_t group_size = end - pos;
+        std::vector<std::unique_ptr<built_partition>> enumerated_group(group_size);
         {
             const active_partition_scope active(progress->active_partitions);
-            std::unique_ptr<built_partition> built =
-                build_partition(shared, head, thread_count, true);
-            back = drain->finish();
-            if (built) {
-                explore_partition(shared, head, *built, pool, thread_count);
-            }
+            run_parallel(pool, group_size,
+                         [&](const size_t k)
+                         {
+                             enumerated_group[k] =
+                                 enumerate_partition(shared, order[pos + k], true);
+                         });
         }
 
-        front += 1;
+        for (size_t k = 0; k < group_size; ++k) {
+            if (stop_requested(shared)) {
+                break;
+            }
+            if (!enumerated_group[k]) {
+                continue;
+            }
+            const active_partition_scope active(progress->active_partitions);
+            const size_t part_idx = order[pos + k];
+            if (index_partition(shared, part_idx, *enumerated_group[k], thread_count, pool)) {
+                explore_partition(shared, part_idx, *enumerated_group[k], pool, thread_count);
+            }
+            enumerated_group[k].reset();
+        }
+        pos = end;
+    }
+
+    // Tier 2: remaining small/medium partitions drained dynamically without barriers.
+    if (split < order.size() && !stop_requested(shared)) {
+        const size_t remaining = order.size() - split;
+        if (!can_parallelize) {
+            for (size_t i = split; i < order.size(); ++i) {
+                if (stop_requested(shared)) {
+                    break;
+                }
+                process_partition_serial(shared, order[i], 0);
+            }
+        } else {
+            const size_t largest_t2 = std::max<size_t>(1, partitions[order[split]].placements);
+            const size_t max_workers = std::min<size_t>(
+                remaining, std::min<size_t>(thread_count, std::max<size_t>(1, batch_budget / largest_t2)));
+            std::atomic<size_t> next{split};
+            (*pool)
+                ->submit_loop(
+                    0, max_workers,
+                    [&](const size_t slot)
+                    {
+                        while (!shared.stop.stop_requested()) {
+                            const size_t i = next.fetch_add(1, std::memory_order_relaxed);
+                            if (i >= order.size()) {
+                                break;
+                            }
+                            process_partition_serial(shared, order[i], slot);
+                        }
+                    },
+                    0)
+                .wait();
+        }
     }
 
     if (explore_cancelled.load(std::memory_order_relaxed) || token.stop_requested()) {
@@ -1795,17 +1644,16 @@ auto run_puzzle_space_search(const puzzle_space_config& config, puzzle_space_pro
     if (log_enabled(2)) {
         const auto ms = [](const std::atomic<std::int64_t>& value)
         { return static_cast<double>(value.load(std::memory_order_relaxed)) / 1'000'000.0; };
-        const double total_ms = ms(times.enumerate) + ms(times.union_find) + ms(times.components) +
+        const double total_ms = ms(times.enumerate) + ms(times.index) + ms(times.components) +
             ms(times.bfs) + ms(times.aggregate) + ms(times.repr);
         const auto share = [&](const std::atomic<std::int64_t>& value)
         { return total_ms > 0.0 ? 100.0 * ms(value) / total_ms : 0.0; };
-        traceln("Puzzle-space phase totals (CPU): enumerate {:.0f}ms ({:.0f}%), union {:.0f}ms "
+        traceln("Puzzle-space phase totals (CPU): enumerate {:.0f}ms ({:.0f}%), index {:.0f}ms "
                 "({:.0f}%), components {:.0f}ms ({:.0f}%), bfs {:.0f}ms ({:.0f}%), aggregate "
                 "{:.0f}ms ({:.0f}%), repr {:.0f}ms ({:.0f}%)",
-                ms(times.enumerate), share(times.enumerate), ms(times.union_find),
-                share(times.union_find), ms(times.components), share(times.components),
-                ms(times.bfs), share(times.bfs), ms(times.aggregate), share(times.aggregate),
-                ms(times.repr), share(times.repr));
+                ms(times.enumerate), share(times.enumerate), ms(times.index), share(times.index),
+                ms(times.components), share(times.components), ms(times.bfs), share(times.bfs),
+                ms(times.aggregate), share(times.aggregate), ms(times.repr), share(times.repr));
     }
 
     set_phase(puzzle_space_phase::done);

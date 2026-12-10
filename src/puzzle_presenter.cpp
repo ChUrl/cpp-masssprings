@@ -116,7 +116,7 @@ auto draw_graph_navigation(puzzle_control_context& context, const int row, const
 
     const int visits = state.get_current_visits();
     context.label(0, current_row, 2, 1,
-                  std::format("{} Moves ({}{} Time at this State)", state.get_total_moves(), visits,
+                  std::format("{} moves ({}{} visit)", state.get_total_moves(), visits,
                               nth(visits)),
                   color);
     ++current_row;

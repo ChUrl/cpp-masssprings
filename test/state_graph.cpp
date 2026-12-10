@@ -23,13 +23,6 @@ TEST_CASE("interactive graph growth keeps physics in sync", "[state_graph]")
             model.try_toggle(graph.get_current_index(), i % lights_out_model::SIZE,
                              (i / lights_out_model::SIZE) % lights_out_model::SIZE);
         graph.update_current(next, model);
-
-        // Let the physics thread publish and continue.
-        {
-            std::lock_guard<std::mutex> lock(physics.state.data_mtx);
-            physics.state.data_consumed = true;
-        }
-        physics.state.data_consumed_cnd.notify_all();
     }
 
     bool synced = false;
@@ -38,9 +31,7 @@ TEST_CASE("interactive graph growth keeps physics in sync", "[state_graph]")
             std::lock_guard<std::mutex> lock(physics.state.data_mtx);
             synced = physics.state.mass_count == model.state_count() &&
                 physics.state.spring_count == graph.get_link_count();
-            physics.state.data_consumed = true;
         }
-        physics.state.data_consumed_cnd.notify_all();
 
         if (synced) {
             break;

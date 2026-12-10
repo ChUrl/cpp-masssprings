@@ -259,13 +259,7 @@ auto sliding_block_presenter::draw_puzzle_controls(puzzle_control_context& conte
     ++next_row;
 
     if (!next_editing) {
-        const bool has_navigation = state.has_distances() || state.has_history() ||
-            state.get_current_index() != state.get_starting_index();
         next_row = draw_graph_navigation(context, next_row, color, state, input);
-        if (!has_navigation) {
-            context.label(0, next_row, 2, 1, "Populate graph (G) for navigation.", GRAY);
-            ++next_row;
-        }
     }
 
     return next_row;
@@ -420,22 +414,19 @@ auto sliding_block_presenter::draw_puzzle_space_controls(puzzle_control_context&
     puzzle_space_min_moves = std::clamp(puzzle_space_min_moves, 0, 999);
 
     const std::optional<block> target = board.try_get_target_block();
+    const std::string target_text = target
+        ? std::format("{}x{}", target->get_width(), target->get_height())
+        : std::string("none");
     context.label(0, next_row, 2, 1,
-                  std::format("Board: {}x{}  Goal: ({},{})  {}", board.get_width(),
+                  std::format("{}x{} | Goal ({},{}) | {} | Tgt {}", board.get_width(),
                               board.get_height(), board.get_goal_x(), board.get_goal_y(),
-                              board.get_restricted() ? "Restricted" : "Free"),
+                              board.get_restricted() ? "Restr" : "Free", target_text),
                   color, !running);
     ++next_row;
 
     context.label(0, next_row, 2, 1,
                   std::format("Inventory: {}", puzzle_space_inventory_text(state)), color,
                   !running);
-    ++next_row;
-
-    context.label(0, next_row, 2, 1,
-                  target ? std::format("Target: {}x{}", target->get_width(), target->get_height())
-                         : std::string("Target: missing"),
-                  color, !running);
     ++next_row;
 
     if (has_walls) {
@@ -458,12 +449,12 @@ auto sliding_block_presenter::draw_puzzle_space_controls(puzzle_control_context&
                 !running);
             ++next_row;
             const int max_walls =
-                context.spinner(1, next_row, 1, 1, "Max Walls: ", puzzle_space_max_walls, 0,
+                context.spinner(1, next_row, 1, 1, "Max Wall: ", puzzle_space_max_walls, 0,
                                 wall_limit, color, !running);
             puzzle_space_max_walls = std::clamp(max_walls, 0, wall_limit);
             puzzle_space_min_walls = std::clamp(puzzle_space_min_walls, 0, puzzle_space_max_walls);
             const int min_walls =
-                context.spinner(0, next_row, 1, 1, "Min Walls: ", puzzle_space_min_walls, 0,
+                context.spinner(0, next_row, 1, 1, "Min Wall: ", puzzle_space_min_walls, 0,
                                 puzzle_space_max_walls, color, !running);
             puzzle_space_min_walls = min_walls;
             ++next_row;
@@ -486,17 +477,17 @@ auto sliding_block_presenter::draw_puzzle_space_controls(puzzle_control_context&
     };
 
     const int max_blocks =
-        context.spinner(1, next_row, 1, 1, "Max Blocks: ", puzzle_space_max_blocks, 1,
+        context.spinner(1, next_row, 1, 1, "Max Blk: ", puzzle_space_max_blocks, 1,
                         static_cast<int>(puzzle::MAX_BLOCKS), color, !running);
     puzzle_space_max_blocks = max_blocks;
     puzzle_space_min_blocks = std::clamp(puzzle_space_min_blocks, 1, puzzle_space_max_blocks);
     const int min_blocks =
-        context.spinner(0, next_row, 1, 1, "Min Blocks: ", puzzle_space_min_blocks, 1,
+        context.spinner(0, next_row, 1, 1, "Min Blk: ", puzzle_space_min_blocks, 1,
                         puzzle_space_max_blocks, color, !running);
     puzzle_space_min_blocks = min_blocks;
     ++next_row;
 
-    const int min_moves = context.spinner(0, next_row, 1, 1, "Min Moves: ", puzzle_space_min_moves,
+    const int min_moves = context.spinner(0, next_row, 2, 1, "Min Moves: ", puzzle_space_min_moves,
                                           0, 999, color, !running);
     puzzle_space_min_moves = min_moves;
     ++next_row;
@@ -541,16 +532,12 @@ auto sliding_block_presenter::draw_puzzle_space_controls(puzzle_control_context&
         std::string progress_text;
         switch (snapshot.phase) {
         case puzzle_space_phase::inventories:
-        case puzzle_space_phase::starting_positions:
             progress_text = "Preparing search";
             break;
         case puzzle_space_phase::counting:
             progress_text = std::format("Counting placements: {} / {} partitions",
                                         format_count(snapshot.partitions_counted),
                                         format_count(snapshot.partitions_total));
-            break;
-        case puzzle_space_phase::probing:
-            progress_text = "Preparing partitions";
             break;
         case puzzle_space_phase::finishing:
             progress_text = "Sorting results";
@@ -597,8 +584,7 @@ auto sliding_block_presenter::draw_puzzle_space_controls(puzzle_control_context&
             snapshot.phase == puzzle_space_phase::finishing;
         const std::string clusters_text =
             exploration_data ? format_count(snapshot.clusters_found) : "--";
-        const bool candidates_ready = snapshot.phase != puzzle_space_phase::inventories &&
-            snapshot.phase != puzzle_space_phase::starting_positions;
+        const bool candidates_ready = snapshot.phase != puzzle_space_phase::inventories;
         std::string candidates_text;
         if (!candidates_ready) {
             candidates_text = "--";
@@ -646,17 +632,14 @@ auto sliding_block_presenter::draw_puzzle_space_controls(puzzle_control_context&
         const bool blocks_first = state.get_puzzle_space_sort() ==
             puzzle_space_sort::most_blocks_fewest_states_most_moves;
         const bool next_blocks_first =
-            context.toggle(0, next_row, 2, 1, "Moves First", "Blocks First", blocks_first, color);
+            context.toggle(0, next_row, 2, 1, "Sort: Moves First", "Sort: Blocks First",
+                           blocks_first, color);
         if (next_blocks_first != blocks_first) {
             state.set_puzzle_space_sort(
                 next_blocks_first ? puzzle_space_sort::most_blocks_fewest_states_most_moves
                                   : puzzle_space_sort::most_moves);
         }
         ++next_row;
-        if (next_blocks_first) {
-            context.label(0, next_row, 2, 1, "Order: blocks, states, moves.", GRAY);
-            ++next_row;
-        }
 
         const int selection = static_cast<int>(state.get_puzzle_space_selection());
         const int result_count = static_cast<int>(results->clusters.size());
@@ -695,9 +678,6 @@ auto sliding_block_presenter::draw_puzzle_space_controls(puzzle_control_context&
             : std::format("{} blocks, {} moves, {} states", format_count(cluster.block_count),
                           format_count(cluster.max_moves), format_count(cluster.state_count));
         context.label(0, next_row, 2, 1, result_text, color);
-        ++next_row;
-
-        context.label(0, next_row, 2, 1, "The result loads automatically.", GRAY);
         ++next_row;
     }
 

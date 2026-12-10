@@ -1,11 +1,9 @@
 #include "puzzle.hpp"
 
-#include "graph_distances.hpp"
 #include "state_model.hpp"
 
 #include <algorithm>
 #include <bit>
-#include <boost/program_options/detail/cmdline.hpp>
 #include <boost/unordered/unordered_flat_map.hpp>
 #include <set>
 
@@ -168,16 +166,6 @@ auto puzzle::unpack_meta() const -> std::tuple<u8, u8, u8, u8, bool, bool>
     const bool g = get_goal();
 
     return {w, h, tx, ty, r, g};
-}
-
-auto puzzle::hash() const -> size_t
-{
-    size_t h = 0;
-    for (size_t i = 0; i < 4; ++i) {
-        hash_combine(h, repr.raw[i]);
-    }
-    hash_combine(h, wall_mask_);
-    return h;
 }
 
 auto puzzle::string_repr() const -> std::string
@@ -947,19 +935,16 @@ auto puzzle::try_add_wall_block(const block b) const -> std::optional<puzzle>
 auto puzzle::blocks_bitmap() const -> u64
 {
     u64 bitmap = wall_mask_;
+    const u8 width = get_width();
     for (u8 i = 0; i < MAX_BLOCKS; ++i) {
-        block b(repr.cooked.blocks[i]);
+        const block b(repr.cooked.blocks[i]);
         if (!b.valid()) {
             break;
         }
-
-        auto [x, y, w, h, t, im] = b.unpack_repr();
-        const u8 width = get_width();
-
+        const auto [x, y, w, h, t, im] = b.unpack_repr();
+        const u64 row_mask = ((u64{1} << w) - 1) << (y * width + x);
         for (int dy = 0; dy < h; ++dy) {
-            for (int dx = 0; dx < w; ++dx) {
-                bitmap_set_bit(bitmap, width, x + dx, y + dy);
-            }
+            bitmap |= row_mask << (dy * width);
         }
     }
     return bitmap;
@@ -1018,8 +1003,11 @@ auto puzzle::blocks_bitmap_v() const -> u64
 auto puzzle::try_move_block_at(const u8 x, const u8 y, const dir dir) const -> std::optional<puzzle>
 {
     const std::optional<block> b = try_get_block(x, y);
+    if (!b) {
+        return std::nullopt;
+    }
     const auto [bx, by, bw, bh, bt, bi] = b->unpack_repr();
-    if (!b || bi) {
+    if (bi) {
         return std::nullopt;
     }
 
@@ -1085,95 +1073,192 @@ auto puzzle::explore_state_space_with_indices(const threadpool thread_pool,
                                               exploration_observer* observer) const
     -> state_space_result
 {
-    constexpr size_t batch_size = 4096;
-
     state_space_result result;
     auto& state_pool = result.states;
-    auto& state_indices = result.indices;
     auto& links = result.links;
-
-    // Start with the current state. Indices are assigned in insertion order, so the BFS frontier
-    // is always a contiguous range of state_pool.
-    state_indices.emplace(*this, 0);
-    state_pool.push_back(*this);
 
     const bool use_parallel = thread_pool.has_value() && *thread_pool != nullptr &&
         (*thread_pool)->get_thread_count() > 1;
-    std::vector<std::vector<puzzle>> neighbors;
-    // A lower-index-only rule misses an edge when the higher-index endpoint already existed
-    // before the lower-index endpoint was processed. Track the undirected edge explicitly so
-    // every transition appears exactly once in the graph.
-    boost::unordered_flat_set<u64> seen_edges;
 
-    const auto merge_candidate = [&](const puzzle& candidate, const size_t current_idx)
-    {
-        auto [it, inserted] = state_indices.emplace(candidate, state_pool.size());
-        if (inserted) {
-            state_pool.push_back(candidate);
-        }
+    if (!use_parallel) {
+        auto& state_indices = result.indices;
+        state_indices.emplace(*this, 0);
+        state_pool.push_back(*this);
 
-        const size_t first = std::min(current_idx, static_cast<size_t>(it->second));
-        const size_t second = std::max(current_idx, static_cast<size_t>(it->second));
-        if (seen_edges.insert((u64{first} << 32) | static_cast<u64>(second)).second) {
-            links.emplace_back(first, second);
-        }
-    };
-
-    // Process one BFS frontier at a time. A frontier is the range of states that existed before
-    // the previous frontier produced new states. Neighbour generation is parallel; merging stays
-    // in state order so indices and links are identical to the sequential BFS.
-    size_t frontier_begin = 0;
-    size_t frontier_end = state_pool.size();
-    while (frontier_begin < frontier_end) {
-        for (size_t batch_begin = frontier_begin; batch_begin < frontier_end;
-             batch_begin += batch_size) {
-            const size_t batch_end = std::min(frontier_end, batch_begin + batch_size);
-            const size_t batch_count = batch_end - batch_begin;
-
-            if (use_parallel && batch_count >= 64) {
-                neighbors.resize(batch_count);
-                for (size_t i = 0; i < batch_count; ++i) {
-                    auto& node_neighbors = neighbors[i];
-                    node_neighbors.clear();
-                    const size_t expected = 4 * state_pool[batch_begin + i].block_count();
-                    if (node_neighbors.capacity() < expected) {
-                        node_neighbors.reserve(expected);
-                    }
-                }
-
-                (*thread_pool)
-                    ->submit_loop(0, batch_count,
-                                  [&](const size_t i)
-                                  {
-                                      state_pool[batch_begin + i].for_each_adjacent(
-                                          [&](const puzzle& p) { neighbors[i].push_back(p); });
-                                  })
-                    .wait();
-
-                for (size_t i = 0; i < batch_count; ++i) {
-                    const size_t current_idx = batch_begin + i;
-                    for (const puzzle& p : neighbors[i]) {
-                        merge_candidate(p, current_idx);
-                    }
-                }
-            } else {
-                for (size_t current_idx = batch_begin; current_idx < batch_end; ++current_idx) {
-                    const puzzle current = state_pool[current_idx];
-                    current.for_each_adjacent([&](const puzzle& p)
-                                              { merge_candidate(p, current_idx); });
-                }
-            }
-
-            if (observer != nullptr && !observer->on_states_explored(state_pool.size())) {
+        for (size_t head = 0; head < state_pool.size(); ++head) {
+            if (observer != nullptr && (head & 0xFFFu) == 0 &&
+                !observer->on_states_explored(state_pool.size())) {
                 result.cancelled = true;
                 return result;
             }
+            const puzzle current = state_pool[head];
+            current.for_each_adjacent(
+                [&](const puzzle& candidate)
+                {
+                    auto [it, inserted] = state_indices.emplace(candidate, state_pool.size());
+                    if (inserted) {
+                        state_pool.push_back(candidate);
+                    }
+                    if (head < it->second) {
+                        links.emplace_back(head, it->second);
+                    }
+                });
+        }
+        return result;
+    }
+
+    // Parallel 64-shard level-synchronous BFS: each shard owns its own hash table
+    // exclusively during deduplication (zero locks, zero serial hash-map bottleneck).
+    constexpr size_t NUM_SHARDS = 64;
+    constexpr size_t SHARD_MASK = NUM_SHARDS - 1;
+    constexpr u32 NEW_TAG = 0x8000'0000u;
+
+    const size_t workers = (*thread_pool)->get_thread_count();
+    std::array<puzzlemap<u32>, NUM_SHARDS> shards;
+    shards[(this->hash() >> 58) & SHARD_MASK].emplace(*this, u32{0});
+    state_pool.push_back(*this);
+
+    struct candidate_edge
+    {
+        puzzle state;
+        u32 src = 0;
+    };
+    std::vector<std::array<std::vector<candidate_edge>, NUM_SHARDS>> buckets(workers);
+    std::array<std::vector<puzzle>, NUM_SHARDS> shard_new_states;
+    std::array<std::vector<std::pair<u32, u32>>, NUM_SHARDS> shard_links;
+    std::array<u32, NUM_SHARDS> shard_base{};
+    std::array<size_t, NUM_SHARDS> link_base{};
+
+    size_t frontier_begin = 0;
+    size_t frontier_end = 1;
+    while (frontier_begin < frontier_end) {
+        const size_t frontier_size = frontier_end - frontier_begin;
+
+        if (frontier_size < 2048) {
+            for (size_t current_idx = frontier_begin; current_idx < frontier_end; ++current_idx) {
+                const puzzle current = state_pool[current_idx];
+                current.for_each_adjacent(
+                    [&](const puzzle& candidate)
+                    {
+                        auto& map = shards[(candidate.hash() >> 58) & SHARD_MASK];
+                        auto [it, inserted] =
+                            map.emplace(candidate, static_cast<u32>(state_pool.size()));
+                        if (inserted) {
+                            state_pool.push_back(candidate);
+                        }
+                        if (current_idx < it->second) {
+                            links.emplace_back(current_idx, it->second);
+                        }
+                    });
+            }
+        } else {
+            const size_t active_workers = std::min(workers, frontier_size);
+            (*thread_pool)
+                ->submit_loop(
+                    0, active_workers,
+                    [&](const size_t w)
+                    {
+                        auto& wb = buckets[w];
+                        for (size_t s = 0; s < NUM_SHARDS; ++s) {
+                            wb[s].clear();
+                        }
+                        const size_t start = frontier_begin + w * frontier_size / active_workers;
+                        const size_t end =
+                            frontier_begin + (w + 1) * frontier_size / active_workers;
+                        for (size_t idx = start; idx < end; ++idx) {
+                            const auto src = static_cast<u32>(idx);
+                            state_pool[idx].for_each_adjacent(
+                                [&](const puzzle& candidate)
+                                {
+                                    const size_t s = (candidate.hash() >> 58) & SHARD_MASK;
+                                    wb[s].push_back(candidate_edge{candidate, src});
+                                });
+                        }
+                    },
+                    0)
+                .wait();
+
+            (*thread_pool)
+                ->submit_loop(
+                    0, NUM_SHARDS,
+                    [&](const size_t s)
+                    {
+                        auto& map = shards[s];
+                        auto& new_states = shard_new_states[s];
+                        auto& slinks = shard_links[s];
+                        new_states.clear();
+                        slinks.clear();
+                        for (size_t w = 0; w < active_workers; ++w) {
+                            for (const candidate_edge& edge : buckets[w][s]) {
+                                auto [it, inserted] = map.emplace(
+                                    edge.state, NEW_TAG | static_cast<u32>(new_states.size()));
+                                if (inserted) {
+                                    new_states.push_back(edge.state);
+                                    slinks.emplace_back(edge.src, it->second);
+                                } else {
+                                    const u32 dst = it->second;
+                                    if ((dst & NEW_TAG) != 0 || edge.src < dst) {
+                                        slinks.emplace_back(edge.src, dst);
+                                    }
+                                }
+                            }
+                        }
+                    },
+                    0)
+                .wait();
+
+            u32 state_cursor = static_cast<u32>(frontier_end);
+            size_t link_cursor = links.size();
+            for (size_t s = 0; s < NUM_SHARDS; ++s) {
+                shard_base[s] = state_cursor;
+                state_cursor += static_cast<u32>(shard_new_states[s].size());
+                link_base[s] = link_cursor;
+                link_cursor += shard_links[s].size();
+            }
+            state_pool.resize(state_cursor);
+            links.resize(link_cursor);
+
+            (*thread_pool)
+                ->submit_loop(
+                    0, NUM_SHARDS,
+                    [&](const size_t s)
+                    {
+                        auto& map = shards[s];
+                        const auto& new_states = shard_new_states[s];
+                        const u32 base = shard_base[s];
+                        for (size_t k = 0; k < new_states.size(); ++k) {
+                            const u32 global_id = base + static_cast<u32>(k);
+                            state_pool[global_id] = new_states[k];
+                            map[new_states[k]] = global_id;
+                        }
+                        const auto& slinks = shard_links[s];
+                        const size_t lbase = link_base[s];
+                        for (size_t k = 0; k < slinks.size(); ++k) {
+                            const u32 src = slinks[k].first;
+                            u32 dst = slinks[k].second;
+                            if ((dst & NEW_TAG) != 0) {
+                                dst = base + (dst & ~NEW_TAG);
+                            }
+                            links[lbase + k] = spring{src, dst};
+                        }
+                    },
+                    0)
+                .wait();
+        }
+
+        if (observer != nullptr && !observer->on_states_explored(state_pool.size())) {
+            result.cancelled = true;
+            break;
         }
 
         frontier_begin = frontier_end;
         frontier_end = state_pool.size();
     }
 
+    result.indices.reserve(state_pool.size());
+    for (size_t i = 0; i < state_pool.size(); ++i) {
+        result.indices.emplace(state_pool[i], i);
+    }
     return result;
 }
 
@@ -1182,165 +1267,4 @@ auto puzzle::explore_state_space(const threadpool thread_pool) const
 {
     state_space_result result = explore_state_space_with_indices(thread_pool);
     return {std::move(result.states), std::move(result.links)};
-}
-
-auto puzzle::get_cluster_id_and_solution(exploration_observer* observer) const
-    -> cluster_exploration
-{
-    state_space_result explored = explore_state_space_with_indices(std::nullopt, observer);
-
-    cluster_exploration result;
-    result.states = std::move(explored.states);
-    result.cancelled = explored.cancelled;
-
-    if (result.states.empty()) {
-        result.cluster_id = *this;
-        result.hardest = *this;
-        return result;
-    }
-
-    std::vector<size_t> solutions;
-    result.cluster_id = result.states[0];
-    for (size_t i = 0; i < result.states.size(); ++i) {
-        if (result.states[i] < result.cluster_id) {
-            result.cluster_id = result.states[i];
-        }
-        if (result.states[i].goal_reached()) {
-            solutions.emplace_back(i);
-        }
-    }
-
-    result.hardest = result.cluster_id;
-    if (result.cancelled) {
-        return result;
-    }
-    if (solutions.empty()) {
-        return result;
-    }
-
-    // TODO: We only need to search until a distance equal to min_moves is found.
-    //       Maybe DFS instead of BFS could even be faster on average?
-    // TODO: Split moves from solvable calculation. We only need to count the moves if the cluster
-    // is solvable at all.
-    graph_distances distances;
-    distances.calculate_distances(result.states.size(), explored.links, solutions);
-
-    result.winnable = true;
-    int max_distance = 0;
-    size_t hardest_index = 0;
-    for (size_t i = 0; i < distances.distances.size(); ++i) {
-        if (distances.distances[i] > max_distance) {
-            max_distance = distances.distances[i];
-            hardest_index = i;
-        }
-    }
-
-    result.max_moves = max_distance;
-    result.hardest = result.states[hardest_index];
-    return result;
-}
-
-auto puzzle::generate_block_sets(const puzzle& p, const blockset2& permitted_blocks,
-                                 const block target_block, const u8 max_blocks,
-                                 const std::stop_token stop) -> std::vector<blockmap2<u8>>
-{
-    std::vector<blockmap2<u8>> result;
-
-    const u8 board_area = p.get_width() * p.get_height();
-    blockmap2<u8> max_counts;
-
-    blockmap2<u8> block_areas;
-    for (const block& b : permitted_blocks) {
-        const u8 block_area = b.get_width() * b.get_height();
-        block_areas[b] = block_area;
-    }
-
-    const u8 target_area = target_block.get_width() * target_block.get_height();
-    for (const block& b : permitted_blocks) {
-        const u8 block_area = block_areas[b];
-        max_counts[b] =
-            std::min(max_blocks, static_cast<u8>((board_area - target_area) / block_area));
-    }
-
-    blockmap2<u8> current_set;
-    while (true) {
-        if (stop.stop_requested()) {
-            break;
-        }
-
-        // Check if we have generated a valid set
-        int used_blocks = 0;
-        int used_area = 0;
-        for (const block& b : permitted_blocks) {
-            used_blocks += current_set[b];
-            used_area += current_set[b] * block_areas[b];
-        }
-        if (used_blocks > 0 && used_blocks <= max_blocks && used_area <= board_area - target_area) {
-            result.push_back(current_set);
-        }
-
-        // Increase counter
-        size_t pos = 0;
-        for (const block& b : permitted_blocks) {
-            ++current_set[b];
-            if (current_set[b] <= max_counts[b]) {
-                break;
-            }
-
-            // The counter overflowed
-            current_set[b] = 0;
-            ++pos;
-        }
-
-        // All counters overflowed, finished
-        if (pos == permitted_blocks.size()) {
-            break;
-        }
-    }
-
-    return result;
-}
-
-auto puzzle::generate_initial_puzzles(const puzzle& p, const block target_block,
-                                      const std::tuple<u8, u8, u8, u8>& target_block_pos_range,
-                                      const std::stop_token stop) -> std::vector<puzzle>
-{
-    std::vector<puzzle> result;
-
-    const auto [txs, tys, txe, tye] = target_block_pos_range;
-
-    for (int tx = txs; tx <= txe; ++tx) {
-        for (int ty = tys; ty <= tye; ++ty) {
-            if (stop.stop_requested()) {
-                return result;
-            }
-
-            block t = target_block;
-            t = t.set_x(tx);
-            t = t.set_y(ty);
-
-// This cannot happen if the target_block_pos_range is set correctly
-#ifdef RUNTIME_CHECKS
-            if (!p.covers(t)) {
-                continue;
-            }
-#endif
-
-            std::array<u16, MAX_BLOCKS> blocks = invalid_blocks();
-            blocks[0] = t.repr;
-
-            // Don't exclude already won configurations, as min_moves is based on the
-            // max distance from the entire cluster, not only the initial state
-
-            // puzzle _p = puzzle(p.repr.cooked.meta, blocks);
-            // if (_p.goal_reached()) {
-            //     continue;
-            // }
-            // result.emplace_back(_p);
-
-            result.emplace_back(p.repr.cooked.meta, blocks, p.wall_mask_);
-        }
-    }
-
-    return result;
 }

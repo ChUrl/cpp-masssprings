@@ -96,11 +96,31 @@ TEST_CASE("parallel exploration matches sequential exploration", "[explore]")
     const state_space_result parallel = p->explore_state_space_with_indices(threadpool{&pool});
 
     REQUIRE(parallel.states.size() == sequential.states.size());
-    REQUIRE(parallel.links == sequential.links);
-    for (size_t i = 0; i < sequential.states.size(); ++i) {
-        REQUIRE(parallel.states[i] == sequential.states[i]);
-    }
+    REQUIRE(parallel.links.size() == sequential.links.size());
+    REQUIRE(parallel.indices.size() == sequential.states.size());
+    REQUIRE(parallel.states[0] == sequential.states[0]);
+
     for (size_t i = 0; i < parallel.states.size(); ++i) {
         REQUIRE(parallel.indices.at(parallel.states[i]) == i);
+        REQUIRE(sequential.indices.contains(parallel.states[i]));
+    }
+
+    // Verify exact graph isomorphism: every edge in parallel maps bijectively to an edge in
+    // sequential under the canonical state identity.
+    boost::unordered_flat_set<u64> seq_edges;
+    seq_edges.reserve(sequential.links.size());
+    for (const auto& [a, b] : sequential.links) {
+        REQUIRE(a < b);
+        seq_edges.insert((u64{a} << 32) | static_cast<u64>(b));
+    }
+    boost::unordered_flat_set<u64> par_edges;
+    par_edges.reserve(parallel.links.size());
+    for (const auto& [a, b] : parallel.links) {
+        REQUIRE(a < b);
+        const size_t sa = sequential.indices.at(parallel.states[a]);
+        const size_t sb = sequential.indices.at(parallel.states[b]);
+        const u64 key = (u64{std::min(sa, sb)} << 32) | static_cast<u64>(std::max(sa, sb));
+        REQUIRE(seq_edges.contains(key));
+        REQUIRE(par_edges.insert(key).second);
     }
 }

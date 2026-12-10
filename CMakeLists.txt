@@ -14,6 +14,7 @@ option(DISABLE_BACKWARD "Disable backward stacktrace printer" OFF)
 option(DISABLE_TRACY "Disable the Tracy profiler client" OFF)
 option(DISABLE_TESTS "Disable building tests" OFF)
 option(DISABLE_BENCH "Disable building benchmarks" OFF)
+option(ENABLE_MEMORY_TRACKER "Override global new/delete to track C++ heap bytes" OFF)
 
 # Headers + Sources (excluding main.cpp)
 set(SOURCES
@@ -82,6 +83,11 @@ endif()
 
 if(NOT DISABLE_THREADPOOL)
     list(APPEND FLAGS THREADPOOL)
+endif()
+
+if(ENABLE_MEMORY_TRACKER)
+    list(APPEND FLAGS MEMORY_TRACKER)
+    message("-- MEMORY_TRACKER: Enabled")
 endif()
 
 if(NOT DISABLE_BACKWARD)
@@ -158,7 +164,6 @@ if(NOT DISABLE_TESTS AND NOT WIN32)
         test/graph_distances.cpp
         test/hanoi.cpp
         test/lights_out.cpp
-        test/memory_tracker.cpp
         test/octree_parallel.cpp
         test/placement_space.cpp
         test/puzzle_canvas.cpp
@@ -171,10 +176,16 @@ if(NOT DISABLE_TESTS AND NOT WIN32)
         test/sudoku4.cpp
         # test/puzzle.cpp
     )
+    if(ENABLE_MEMORY_TRACKER)
+        list(APPEND TEST_SOURCES test/memory_tracker.cpp)
+    endif()
 
     add_executable(tests ${TEST_SOURCES} ${SOURCES})
     target_include_directories(tests PRIVATE include)
     target_link_libraries(tests Catch2::Catch2WithMain raylib GLEW::GLEW glfw)
+    if(ENABLE_MEMORY_TRACKER)
+        target_compile_definitions(tests PRIVATE MEMORY_TRACKER)
+    endif()
 
     include(Catch)
     catch_discover_tests(tests)

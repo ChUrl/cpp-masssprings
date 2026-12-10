@@ -1,59 +1,70 @@
 #version 430
 
-layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
 
-layout(std430, binding = 0) buffer Positions
+layout(std430, binding = 0) readonly buffer PositionsIn
 {
-    float positions[];
+    vec4 positions_in[];
 };
 
-layout(std430, binding = 1) readonly buffer Springs
+layout(std430, binding = 1) writeonly buffer PositionsOut
 {
-    uint springs[];
+    vec4 positions_out[];
 };
 
-layout(std430, binding = 2) readonly buffer ColoredSprings
+layout(std430, binding = 2) readonly buffer AdjacencyOffsets
 {
-    uint colored_springs[];
+    uint adj_offsets[];
 };
 
-uniform uint offset;
-uniform uint count;
+layout(std430, binding = 3) readonly buffer AdjacencyNeighbors
+{
+    uint adj_neighbors[];
+};
+
+uniform int count;
 uniform float restLength;
 uniform float relaxation;
+uniform int planar;
 
 void main()
 {
-    const uint index = gl_GlobalInvocationID.x;
-    if (index >= count) {
+    const uint mass = gl_GlobalInvocationID.x;
+    if (mass >= uint(count)) {
         return;
     }
 
-    const uint spring_index = colored_springs[offset + index];
-    const uint a = springs[2 * spring_index + 0];
-    const uint b = springs[2 * spring_index + 1];
+    const vec3 pos = positions_in[mass].xyz;
+    const uint begin = adj_offsets[mass];
+    const uint end = adj_offsets[mass + 1u];
 
-    vec3 delta = vec3(positions[3 * a + 0] - positions[3 * b + 0],
-                      positions[3 * a + 1] - positions[3 * b + 1],
-                      positions[3 * a + 2] - positions[3 * b + 2]);
-    const float len_sq = dot(delta, delta);
-    if (len_sq < 1e-12) {
-        return;
+    vec3 correction = vec3(0.0);
+    uint hits = 0u;
+    for (uint entry = begin; entry < end; ++entry) {
+        const uint other = adj_neighbors[entry];
+        const vec3 delta = pos - positions_in[other].xyz;
+        const float len_sq = dot(delta, delta);
+        if (len_sq < 1e-12) {
+            continue;
+        }
+
+        const float inv_len = inversesqrt(len_sq);
+        const float len = len_sq * inv_len;
+        if (len >= restLength) {
+            continue;
+        }
+
+        correction -= delta * ((1.0 - restLength * inv_len) * 0.5);
+        ++hits;
     }
 
-    const float len = sqrt(len_sq);
-    if (len >= restLength) {
-        return;
+    vec3 new_pos = pos;
+    if (hits > 0u) {
+        new_pos += correction * (relaxation / float(hits));
+    }
+    if (planar != 0) {
+        new_pos.z = 0.0;
     }
 
-    const float correction = (len - restLength) / len * 0.5 * relaxation;
-    delta *= correction;
-
-    positions[3 * a + 0] -= delta.x;
-    positions[3 * a + 1] -= delta.y;
-    positions[3 * a + 2] -= delta.z;
-
-    positions[3 * b + 0] += delta.x;
-    positions[3 * b + 1] += delta.y;
-    positions[3 * b + 2] += delta.z;
+    positions_out[mass] = vec4(new_pos, 0.0);
 }

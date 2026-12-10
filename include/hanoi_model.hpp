@@ -3,8 +3,6 @@
 
 #include "state_model.hpp"
 
-#include <boost/unordered/unordered_flat_map.hpp>
-
 #include <array>
 #include <cstdint>
 #include <optional>
@@ -30,9 +28,10 @@ public:
 private:
     int disk_count_ = DEFAULT_DISKS;
     int target_peg_ = 2;
+    size_t rank_space_ = 59'049;
 
     std::vector<std::uint32_t> states;
-    boost::unordered_flat_map<std::uint32_t, size_t> indices;
+    std::vector<std::uint32_t> rank_to_id;
 
 public:
     hanoi_model();
@@ -71,6 +70,7 @@ public:
     auto for_each_legal_move(std::uint32_t state, F&& callback) const -> void;
 
 private:
+    [[nodiscard]] static auto rank_code(std::uint32_t state) -> std::uint32_t;
     [[nodiscard]] static auto peg_mask(int disk) -> std::uint32_t;
     [[nodiscard]] static auto peg_from_code(std::uint32_t state, int disk) -> int;
     [[nodiscard]] auto with_peg(std::uint32_t state, int disk, int peg) const -> std::uint32_t;

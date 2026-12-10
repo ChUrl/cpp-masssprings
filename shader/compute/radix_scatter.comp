@@ -4,12 +4,12 @@ layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
 
 layout(std430, binding = 0) readonly buffer Source
 {
-    uvec4 elements[];
+    uvec2 src[];
 };
 
 layout(std430, binding = 1) writeonly buffer Destination
 {
-    uvec4 output_elements[];
+    uvec2 dst[];
 };
 
 layout(std430, binding = 2) readonly buffer Offsets
@@ -17,61 +17,87 @@ layout(std430, binding = 2) readonly buffer Offsets
     uint offsets[];
 };
 
+layout(std430, binding = 3) readonly buffer BinTotals
+{
+    // [256..511]: global exclusive bin offsets
+    uint bin_data[];
+};
+
 uniform int count;
 uniform int shift;
+uniform int blockCount;
 
-const uint block_size = 1024u;
-const uint chunk_size = 64u;
-
-shared uvec4 block[1024];
-shared uint chunk_counts[16 * 16];
-
-uint digit_of(const uvec4 element, const int digit_shift)
-{
-    if (digit_shift < 32) {
-        return (element.x >> uint(digit_shift)) & 0xFu;
-    }
-    return (element.y >> uint(digit_shift - 32)) & 0xFu;
-}
+shared uvec2 s_vals[256];
+shared uint s_keys[256];
+shared uvec2 s_sum[256];
+shared uint s_bin_start[256];
 
 void main()
 {
-    const uint local = gl_LocalInvocationID.x;
-    const uint block_index = gl_WorkGroupID.x;
-    const uint base = block_index * block_size;
-    const uint remaining = uint(count) > base ? uint(count) - base : 0u;
-    const uint valid = min(block_size, remaining);
+    const uint tid = gl_LocalInvocationID.x;
+    const uint block_id = gl_WorkGroupID.x;
+    const uint base = block_id * 256u;
+    const uint valid = (uint(count) > base) ? min(256u, uint(count) - base) : 0u;
 
-    for (uint i = local; i < block_size; i += 256u) {
-        block[i] = i < valid ? elements[base + i] : uvec4(0u);
+    uvec2 val = (tid < valid) ? src[base + tid] : uvec2(0xFFFFFFFFu, 0u);
+    uint key8 = (tid < valid) ? ((val.x >> uint(shift)) & 0xFFu) : 0xFFu;
+
+    // 4-pass 2-bit stable radix sort in L1 shared memory orders the tile by 8-bit digit so
+    // global writes are coalesced and in-block rank is a single subtraction.
+    for (uint b = 0u; b < 8u; b += 2u) {
+        const uint d2 = (key8 >> b) & 3u;
+        const uint lo = (d2 == 0u) ? 1u : ((d2 == 1u) ? 0x10000u : 0u);
+        const uint hi = (d2 == 2u) ? 1u : ((d2 == 3u) ? 0x10000u : 0u);
+        const uvec2 my_cnt = uvec2(lo, hi);
+
+        s_sum[tid] = my_cnt;
+        barrier();
+
+        for (uint offset = 1u; offset < 256u; offset <<= 1u) {
+            const uvec2 v = (tid >= offset) ? s_sum[tid - offset] : uvec2(0u);
+            barrier();
+            s_sum[tid] += v;
+            barrier();
+        }
+
+        const uvec2 total = s_sum[255u];
+        const uvec2 excl = s_sum[tid] - my_cnt;
+
+        const uint t0 = total.x & 0xFFFFu;
+        const uint t1 = total.x >> 16u;
+        const uint t2 = total.y & 0xFFFFu;
+
+        uint dest = 0u;
+        if (d2 == 0u) {
+            dest = excl.x & 0xFFFFu;
+        } else if (d2 == 1u) {
+            dest = t0 + (excl.x >> 16u);
+        } else if (d2 == 2u) {
+            dest = t0 + t1 + (excl.y & 0xFFFFu);
+        } else {
+            dest = t0 + t1 + t2 + (excl.y >> 16u);
+        }
+
+        s_vals[dest] = val;
+        s_keys[dest] = key8;
+        barrier();
+
+        val = s_vals[tid];
+        key8 = s_keys[tid];
+        barrier();
+    }
+
+    if (tid < valid) {
+        if (tid == 0u || s_keys[tid - 1u] != key8) {
+            s_bin_start[key8] = tid;
+        }
     }
     barrier();
 
-    // 16 bins x 16 chunks. Each thread owns one bin in one chunk, so all 256 threads do useful
-    // work while the concatenation inside a bin remains ordered by chunk and by source position.
-    const uint bin = local & 15u;
-    const uint chunk = local >> 4u;
-    const uint begin = chunk * chunk_size;
-    const uint end = min(begin + chunk_size, valid);
-
-    uint count_in_chunk = 0u;
-    for (uint i = begin; i < end; ++i) {
-        if (digit_of(block[i], shift) == bin) {
-            ++count_in_chunk;
-        }
-    }
-    chunk_counts[bin * 16u + chunk] = count_in_chunk;
-    barrier();
-
-    uint chunk_prefix = 0u;
-    for (uint previous = 0u; previous < chunk; ++previous) {
-        chunk_prefix += chunk_counts[bin * 16u + previous];
-    }
-
-    uint position = offsets[block_index * 16u + bin] + chunk_prefix;
-    for (uint i = begin; i < end; ++i) {
-        if (digit_of(block[i], shift) == bin) {
-            output_elements[position++] = block[i];
-        }
+    if (tid < valid) {
+        const uint local_rank = tid - s_bin_start[key8];
+        const uint out_idx =
+            bin_data[256u + key8] + offsets[key8 * uint(blockCount) + block_id] + local_rank;
+        dst[out_idx] = val;
     }
 }

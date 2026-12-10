@@ -20,9 +20,7 @@ enum class puzzle_space_phase
 {
     idle,
     inventories,
-    starting_positions,
     counting,
-    probing,
     exploring,
     finishing,
     done,
@@ -151,7 +149,6 @@ struct puzzle_space_progress
 
     std::atomic<size_t> inventories{0};
     std::atomic<size_t> wall_layouts{0};
-    std::atomic<size_t> starting_positions{0};
     std::atomic<size_t> candidates_total{0};
     std::atomic<size_t> candidates_done{0};
     // Counting-phase progress; candidates_total is only final once counting ends.
@@ -161,26 +158,15 @@ struct puzzle_space_progress
     std::atomic<size_t> duplicate_candidates{0};
     std::atomic<size_t> clusters_found{0};
     std::atomic<size_t> states_explored{0};
-    std::atomic<size_t> cache_states{0};
-    std::atomic<size_t> max_active_states{0};
     std::atomic<size_t> live_states{0};
-    std::atomic<size_t> peak_live_states{0};
-
-    // Probe statistics used to initialize the projections.
-    std::atomic<size_t> probe_candidates{0};
-    std::atomic<size_t> probe_unique{0};
 
     // Rough memory accounting. All values are estimates of our own containers, not the process
     // resident set size.
     std::atomic<size_t> fixed_bytes{0};
     std::atomic<size_t> cache_bytes{0};
-    std::atomic<size_t> active_bytes{0};
     std::atomic<size_t> result_bytes{0};
-    std::atomic<size_t> estimated_peak_bytes{0};
     std::atomic<size_t> projected_peak_bytes{0};
-    std::atomic<size_t> probe_peak_bytes{0};
     std::atomic<std::int64_t> eta_seconds{-1};
-    std::atomic<std::int64_t> probe_eta_seconds{-1};
 };
 
 // Derives all search parameters that have a board equivalent. max_blocks == 0 means "use the

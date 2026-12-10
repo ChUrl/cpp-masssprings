@@ -100,4 +100,74 @@ public:
     }
 };
 
+/**
+ * Shared BFS exploration for models whose states are compact integer codes stored in a contiguous
+ * `states` vector and deduplicated by `indices`. Because states are appended in BFS discovery
+ * order, `states` itself serves as the FIFO queue with no auxiliary queue allocation.
+ */
+template <typename Code, typename Map, typename ExpandFn>
+auto explore_coded_bfs(std::vector<Code>& states, Map& indices, const Code start_code,
+                       const Code current_code, const bool directed, const size_t reserve_states,
+                       const size_t reserve_links, exploration_observer* observer, ExpandFn&& expand)
+    -> exploration_result
+{
+    states.clear();
+    indices.clear();
+    if (reserve_states > 0) {
+        states.reserve(reserve_states);
+        indices.reserve(reserve_states);
+    }
+
+    const auto insert = [&](const Code code) -> state_id
+    {
+        auto [it, inserted] = indices.emplace(code, states.size());
+        if (inserted) {
+            states.push_back(code);
+        }
+        return it->second;
+    };
+
+    const state_id start_id = insert(start_code);
+
+    std::vector<spring> links;
+    if (reserve_links > 0) {
+        links.reserve(reserve_links);
+    }
+
+    for (size_t head = 0; head < states.size(); ++head) {
+        if (observer != nullptr && (head & 0xFFFu) == 0 &&
+            !observer->on_states_explored(states.size())) {
+            exploration_result result;
+            result.links = std::move(links);
+            result.start = start_id;
+            result.current = start_id;
+            result.complete = false;
+            result.directed = directed;
+            result.cancelled = true;
+            return result;
+        }
+
+        const Code state = states[head];
+        expand(state,
+               [&](const Code next_state)
+               {
+                   const state_id next_id = insert(next_state);
+                   if (directed || head < next_id) {
+                       links.emplace_back(head, next_id);
+                   }
+               });
+    }
+
+    // Insert current_code after BFS so a state outside the explored component remains addressable.
+    const state_id current_id = insert(current_code);
+
+    exploration_result result;
+    result.links = std::move(links);
+    result.start = start_id;
+    result.current = current_id;
+    result.complete = true;
+    result.directed = directed;
+    return result;
+}
+
 #endif

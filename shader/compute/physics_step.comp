@@ -1,0 +1,136 @@
+#version 430
+
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+// Compact 32-byte LBVH node (zero children buffer, zero DFS stack).
+struct Node
+{
+    vec3 center;
+    float mass_total;
+    float size_sq;
+    int left;
+    int right;
+    int skip;
+};
+
+layout(std430, binding = 0) readonly buffer PositionsCurr
+{
+    vec4 pos_curr[];
+};
+
+layout(std430, binding = 1) readonly buffer PositionsPrev
+{
+    vec4 pos_prev[];
+};
+
+layout(std430, binding = 2) writeonly buffer PositionsNext
+{
+    vec4 pos_next[];
+};
+
+layout(std430, binding = 3) readonly buffer AdjacencyOffsets
+{
+    uint adj_offsets[];
+};
+
+layout(std430, binding = 4) readonly buffer AdjacencyNeighbors
+{
+    uint adj_neighbors[];
+};
+
+layout(std430, binding = 5) readonly buffer Nodes
+{
+    Node nodes[];
+};
+
+layout(std430, binding = 6) readonly buffer MortonOrder
+{
+    uint order[];
+};
+
+uniform int count;
+uniform float restLength;
+uniform float springK;
+uniform float dampeningK;
+uniform float theta2;
+uniform float bhForce;
+uniform float softening;
+uniform float dt;
+uniform float invDt;
+uniform float invMass;
+uniform float verletDamping;
+uniform float maxStep;
+uniform int planar;
+
+void main()
+{
+    const uint slot = gl_GlobalInvocationID.x;
+    if (slot >= uint(count)) {
+        return;
+    }
+
+    // Walk in Morton order so adjacent threads traverse almost identical subtrees.
+    const uint mass = order[slot];
+    const vec3 pos = pos_curr[mass].xyz;
+    const vec3 prev = pos_prev[mass].xyz;
+    const vec3 vel = (pos - prev) * invDt;
+
+    // 1. Tension-only springs + relative velocity damping via CSR adjacency.
+    vec3 force = vec3(0.0);
+    const uint begin = adj_offsets[mass];
+    const uint end = adj_offsets[mass + 1u];
+    for (uint entry = begin; entry < end; ++entry) {
+        const uint other = adj_neighbors[entry];
+        const vec3 other_pos = pos_curr[other].xyz;
+        const vec3 delta = pos - other_pos;
+        const float sq_len = dot(delta, delta);
+        if (sq_len < 1e-12) {
+            continue;
+        }
+
+        const float inv_len = inversesqrt(sq_len);
+        const float len = sq_len * inv_len;
+        if (len <= restLength) {
+            continue;
+        }
+
+        const vec3 other_vel = (other_pos - pos_prev[other].xyz) * invDt;
+        const float hooke = springK * (len - restLength);
+        const float damp = dampeningK * dot(vel - other_vel, delta) * inv_len;
+        force += delta * (-(hooke + damp) * inv_len);
+    }
+
+    // 2. Stackless Barnes-Hut repulsion over the Karras LBVH.
+    //    Leaves live at [(count - 1) + slot], so nodes[(count - 1) + slot].center is the coalesced
+    //    snapshot query position. Zero DFS stack, zero register spill, zero divisions.
+    const vec3 query = nodes[uint(count - 1) + slot].center;
+
+    int idx = 0;
+    while (idx >= 0) {
+        const Node n = nodes[idx];
+        const vec3 delta = query - n.center;
+        const float dist_sq = dot(delta, delta) + softening;
+
+        if (n.left < 0 || n.size_sq < theta2 * dist_sq) {
+            const float inv_dist = inversesqrt(dist_sq);
+            const float inv_dist3 = inv_dist * inv_dist * inv_dist;
+            force += delta * (bhForce * n.mass_total * inv_dist3);
+            idx = n.skip;
+        } else {
+            idx = n.left;
+        }
+    }
+
+    // 3. Verlet integration directly into next-position buffer (3-buffer rotation on host).
+    vec3 step_v = (pos - prev) * (1.0 - verletDamping) + (force * invMass) * (dt * dt);
+    const float step_sq = dot(step_v, step_v);
+    if (step_sq > maxStep * maxStep) {
+        step_v *= maxStep * inversesqrt(step_sq);
+    }
+
+    vec3 new_pos = pos + step_v;
+    if (planar != 0) {
+        new_pos.z = 0.0;
+    }
+    pos_next[mass] = vec4(new_pos, 0.0);
+}

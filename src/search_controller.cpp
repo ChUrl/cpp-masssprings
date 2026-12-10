@@ -310,7 +310,6 @@ auto search_controller::current_memory_bytes() const -> size_t
     }
     return shared_->progress.fixed_bytes.load(std::memory_order_relaxed) +
         shared_->progress.cache_bytes.load(std::memory_order_relaxed) +
-        shared_->progress.active_bytes.load(std::memory_order_relaxed) +
         shared_->progress.result_bytes.load(std::memory_order_relaxed);
 }
 
@@ -440,7 +439,6 @@ auto search_controller::snapshot() const -> search_snapshot
         snapshot.current_search_bytes =
             shared_->progress.fixed_bytes.load(std::memory_order_relaxed) +
             shared_->progress.cache_bytes.load(std::memory_order_relaxed) +
-            shared_->progress.active_bytes.load(std::memory_order_relaxed) +
             shared_->progress.result_bytes.load(std::memory_order_relaxed);
         snapshot.estimated_peak_bytes =
             shared_->progress.projected_peak_bytes.load(std::memory_order_relaxed);
@@ -454,17 +452,11 @@ auto search_controller::snapshot() const -> search_snapshot
         case puzzle_space_phase::inventories:
             snapshot.progress_fraction = 0.01f;
             break;
-        case puzzle_space_phase::starting_positions:
-            snapshot.progress_fraction = 0.03f;
-            break;
         case puzzle_space_phase::counting:
             snapshot.progress_fraction = snapshot.partitions_total > 0 ? 0.02f +
                     0.08f * static_cast<float>(snapshot.partitions_counted) /
                         static_cast<float>(snapshot.partitions_total)
                                                                        : 0.02f;
-            break;
-        case puzzle_space_phase::probing:
-            snapshot.progress_fraction = 0.07f;
             break;
         case puzzle_space_phase::exploring:
             snapshot.progress_fraction = snapshot.candidates_total > 0 ? 0.10f +

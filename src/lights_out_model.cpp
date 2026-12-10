@@ -56,7 +56,8 @@ auto lights_out_model::build_tables() -> void
             powers[static_cast<size_t>(i - 1)] * static_cast<std::uint64_t>(rules_.base);
     }
 
-    move_deltas.assign(static_cast<size_t>(cells) * static_cast<size_t>(cells), 0);
+    binary_press_masks.assign(static_cast<size_t>(cells), 0);
+    affected_cells.assign(static_cast<size_t>(cells), {});
     allowed_cells.clear();
 
     const bool wrap = rules_.neighborhood == lights_out_neighborhood::orthogonal_wrap ||
@@ -75,8 +76,12 @@ auto lights_out_model::build_tables() -> void
         if (x < 0 || x >= width || y < 0 || y >= height) {
             return;
         }
-        move_deltas[static_cast<size_t>(cell) * static_cast<size_t>(cells) +
-                    static_cast<size_t>(y * width + x)] = 1;
+        const int target = y * width + x;
+        const std::uint64_t bit = std::uint64_t{1} << target;
+        if ((binary_press_masks[static_cast<size_t>(cell)] & bit) == 0) {
+            binary_press_masks[static_cast<size_t>(cell)] |= bit;
+            affected_cells[static_cast<size_t>(cell)].push_back(target);
+        }
     };
 
     for (int y = 0; y < height; ++y) {
@@ -114,7 +119,8 @@ auto lights_out_model::memory_bytes() const -> size_t
     constexpr size_t entry_overhead = 32;
     return states.capacity() * sizeof(std::uint64_t) +
         indices.size() * (sizeof(std::uint64_t) + sizeof(size_t) + entry_overhead) +
-        powers.capacity() * sizeof(std::uint64_t) + move_deltas.capacity() * sizeof(std::uint8_t) +
+        powers.capacity() * sizeof(std::uint64_t) +
+        binary_press_masks.capacity() * sizeof(std::uint64_t) +
         allowed_cells.capacity() * sizeof(int) + rules_.name.capacity();
 }
 
@@ -177,61 +183,28 @@ auto lights_out_model::explore(const state_id start, const state_id current, con
 
     const std::uint64_t start_code = code(start);
     const std::uint64_t current_code = code(current);
+    const bool directed = directed_edges();
 
-    states.clear();
-    indices.clear();
-
-    const state_id start_id = insert_code(start_code).first;
-
-    std::vector<state_id> queue;
-    queue.reserve(1u << 16);
-    queue.push_back(start_id);
-
-    std::vector<spring> links;
-    links.reserve(1u << 18);
-
-    size_t head = 0;
-    while (head < queue.size()) {
-        if (observer != nullptr && (head & 0xFFFu) == 0 &&
-            !observer->on_states_explored(queue.size())) {
-            exploration_result result;
-            result.links = std::move(links);
-            result.start = start_id;
-            result.current = start_id;
-            result.complete = false;
-            result.cancelled = true;
-            return result;
-        }
-
-        const state_id id = queue[head++];
-        const std::uint64_t state = states[id];
-
-        for (const int cell : allowed_cells) {
-            const std::uint64_t next_state = apply_press(state, cell);
-            const auto [next_id, inserted] = insert_code(next_state);
-            if (inserted) {
-                queue.push_back(next_id);
-            }
-
-            if (directed_edges()) {
-                links.emplace_back(id, next_id);
-            } else if (id < next_id) {
-                links.emplace_back(id, next_id);
-            }
-        }
+    if (rules_.base == 2) {
+        return explore_coded_bfs(states, indices, start_code, current_code, directed, 1u << 12,
+                                 1u << 15, observer,
+                                 [&](const std::uint64_t state, auto&& emit)
+                                 {
+                                     for (const int cell : allowed_cells) {
+                                         emit(state ^
+                                              binary_press_masks[static_cast<size_t>(cell)]);
+                                     }
+                                 });
     }
 
-    // Insert the current state only after the BFS. Inserting it before the BFS would mark it as
-    // visited, so BFS would never expand its outgoing transitions.
-    const state_id current_id = insert_code(current_code).first;
-
-    exploration_result result;
-    result.links = std::move(links);
-    result.start = start_id;
-    result.current = current_id;
-    result.complete = true;
-    result.directed = directed_edges();
-    return result;
+    return explore_coded_bfs(states, indices, start_code, current_code, directed, 1u << 14,
+                             1u << 17, observer,
+                             [&](const std::uint64_t state, auto&& emit)
+                             {
+                                 for (const int cell : allowed_cells) {
+                                     emit(apply_press(state, cell));
+                                 }
+                             });
 }
 
 auto lights_out_model::directed_edges() const -> bool
@@ -347,16 +320,20 @@ auto lights_out_model::toggle_mask(const int x, const int y) -> std::uint16_t
 
 auto lights_out_model::apply_press(const std::uint64_t state, const int cell) const -> std::uint64_t
 {
-    const int cells = rules_.cell_count();
-    const std::uint64_t base = static_cast<std::uint64_t>(rules_.base);
-    const size_t offset = static_cast<size_t>(cell) * static_cast<size_t>(cells);
+    if (rules_.base == 2) {
+        return state ^ binary_press_masks[static_cast<size_t>(cell)];
+    }
 
-    std::uint64_t result = 0;
-    for (int i = 0; i < cells; ++i) {
-        const std::uint64_t power = powers[static_cast<size_t>(i)];
-        int digit = static_cast<int>((state / power) % base);
-        digit = (digit + move_deltas[offset + static_cast<size_t>(i)]) % rules_.base;
-        result += static_cast<std::uint64_t>(digit) * power;
+    const std::uint64_t base = static_cast<std::uint64_t>(rules_.base);
+    std::uint64_t result = state;
+    for (const int target : affected_cells[static_cast<size_t>(cell)]) {
+        const std::uint64_t power = powers[static_cast<size_t>(target)];
+        const std::uint64_t digit = (state / power) % base;
+        if (digit + 1 < base) {
+            result += power;
+        } else {
+            result -= digit * power;
+        }
     }
     return result;
 }
@@ -388,12 +365,9 @@ auto lights_out_model::pressable_string() const -> std::string
 
 auto lights_out_model::insert_code(const std::uint64_t state) -> std::pair<state_id, bool>
 {
-    if (const auto it = indices.find(state); it != indices.end()) {
-        return {it->second, false};
+    auto [it, inserted] = indices.emplace(state, states.size());
+    if (inserted) {
+        states.push_back(state);
     }
-
-    const state_id id = states.size();
-    states.push_back(state);
-    indices.emplace(state, id);
-    return {id, true};
+    return {it->second, inserted};
 }

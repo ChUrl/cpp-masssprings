@@ -1,0 +1,93 @@
+#version 430
+
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+struct Node
+{
+    vec3 center;
+    float mass_total;
+    float size_sq;
+    int left;
+    int right;
+    int skip;
+};
+
+layout(std430, binding = 0) readonly buffer Sorted
+{
+    // x = 30-bit Morton code, y = mass id
+    uvec2 sorted[];
+};
+
+layout(std430, binding = 1) writeonly buffer Nodes
+{
+    Node nodes[];
+};
+
+layout(std430, binding = 2) writeonly buffer Parents
+{
+    int parents[];
+};
+
+uniform int count;
+
+// Longest common prefix of sorted[i].x and sorted[j].x, tie-broken by index so duplicate
+// Morton codes still produce a valid, unique binary radix tree (Karras 2012).
+int delta(const int i, const int j, const int n)
+{
+    if (j < 0 || j >= n) {
+        return -1;
+    }
+    const uint ki = sorted[i].x;
+    const uint kj = sorted[j].x;
+    if (ki == kj) {
+        return 32 + (31 - findMSB(uint(i ^ j)));
+    }
+    return 31 - findMSB(ki ^ kj);
+}
+
+void main()
+{
+    const int i = int(gl_GlobalInvocationID.x);
+    if (i >= count - 1) {
+        return;
+    }
+
+    const int d_right = delta(i, i + 1, count);
+    const int d_left = delta(i, i - 1, count);
+    const int d = (d_right - d_left) >= 0 ? 1 : -1;
+
+    const int delta_min = (d > 0) ? d_left : d_right;
+    int l_max = 2;
+    while (delta(i, i + l_max * d, count) > delta_min) {
+        l_max <<= 1;
+    }
+
+    int l = 0;
+    for (int t = l_max >> 1; t >= 1; t >>= 1) {
+        if (delta(i, i + (l + t) * d, count) > delta_min) {
+            l += t;
+        }
+    }
+    const int j = i + l * d;
+
+    const int delta_node = delta(i, j, count);
+    int s = 0;
+    int t = l;
+    do {
+        t = (t + 1) >> 1;
+        if (s + t < l && delta(i, i + (s + t) * d, count) > delta_node) {
+            s += t;
+        }
+    } while (t > 1);
+    const int gamma = i + s * d + min(d, 0);
+
+    const int first = min(i, j);
+    const int last = max(i, j);
+    const int left_idx = (first == gamma) ? ((count - 1) + gamma) : gamma;
+    const int right_idx = (last == gamma + 1) ? ((count - 1) + gamma + 1) : (gamma + 1);
+
+    nodes[i].left = left_idx;
+    nodes[i].right = right_idx;
+    parents[left_idx] = i;
+    parents[right_idx] = i;
+}

@@ -4,8 +4,10 @@
 #include "config.hpp"
 #include "octree.hpp"
 
+#include <cstdint>
 #include <optional>
 #include <raylib.h>
+#include <vector>
 
 using spring = std::pair<size_t, size_t>;
 
@@ -28,23 +30,22 @@ public:
 
     std::vector<spring> springs;
     // Incremented whenever the graph topology changes. The GPU backend uses this to avoid
-    // rebuilding its CSR/coloring upload every step.
+    // rebuilding its CSR upload every step.
     std::uint64_t topology_version = 0;
 
 private:
-    // Edge coloring for the parallel distance-constraint solve: no two springs of the same color
-    // share a mass, so each color can be projected in parallel without races.
-    std::vector<u32> spring_color;
-    std::vector<u32> color_offsets;   // CSR offsets into colored_springs, size max_color + 2
-    std::vector<u32> colored_springs; // spring indices grouped by color
-    u32 max_spring_color = 0;
-    bool coloring_dirty = true;
+    // Undirected CSR adjacency list shared by race-free per-node spring forces, Jacobi distance
+    // constraints, and the GPU backend.
+    std::vector<u32> adj_offsets;
+    std::vector<u32> adj_neighbors;
+    bool adjacency_dirty = true;
+    u32 rng_state = 0x12345678u;
 
-    auto rebuild_coloring() -> void;
+    auto rebuild_adjacency() -> void;
+    auto next_unit_signed() -> float;
 
 public:
-    cpu_spring_system()
-    {}
+    cpu_spring_system() = default;
 
     NO_COPY_NO_MOVE(cpu_spring_system);
 
@@ -52,15 +53,14 @@ public:
     auto clear() -> void;
     auto add_mass() -> void;
     auto add_spring(size_t a, size_t b) -> void;
+    auto add_mass_springs(size_t num_masses, const std::vector<spring>& new_springs) -> void;
 
     [[nodiscard]] auto memory_bytes() const -> size_t;
 
-    auto ensure_coloring() -> void;
-    auto clear_forces() -> void;
-    auto calculate_spring_force(size_t s) -> void;
+    auto ensure_adjacency() -> void;
     auto calculate_spring_forces(threadpool thread_pool = std::nullopt) -> void;
     auto calculate_repulsion_forces(threadpool thread_pool = std::nullopt) -> void;
-    // Position-based distance constraints: project linked masses back to REST_LENGTH.
+    // Position-based distance constraints: project compressed links back to rest_length (Jacobi).
     auto solve_distance_constraints(int iterations, threadpool thread_pool = std::nullopt) -> void;
     auto verlet_update(size_t m, float dt) -> void;
     auto update(float dt, threadpool thread_pool = std::nullopt) -> void;

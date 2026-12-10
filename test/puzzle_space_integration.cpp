@@ -674,7 +674,6 @@ TEST_CASE("puzzle-space progress reaches done with consistent counters",
     CHECK(progress.candidates_done.load() == progress.candidates_total.load());
     CHECK(progress.states_explored.load() > 0);
     CHECK(progress.clusters_found.load() >= result.clusters.size());
-    CHECK(progress.estimated_peak_bytes.load() > 0);
     CHECK(progress.projected_peak_bytes.load() > 0);
     CHECK(progress.eta_seconds.load() >= 0);
 

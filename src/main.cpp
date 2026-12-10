@@ -80,7 +80,7 @@ auto ui_mode(const cli_options& options) -> int
     SetConfigFlags(FLAG_MSAA_4X_HINT);
     SetConfigFlags(FLAG_WINDOW_RESIZABLE);
     SetConfigFlags(FLAG_WINDOW_ALWAYS_RUN);
-    InitWindow(INITIAL_WIDTH * 2, INITIAL_HEIGHT + COMPACT_MENU_HEIGHT, "MassSprings");
+    InitWindow(INITIAL_WIDTH, INITIAL_HEIGHT, "MassSprings");
 
     // GLEW setup
     glewExperimental = GL_TRUE;
@@ -103,9 +103,6 @@ auto ui_mode(const cli_options& options) -> int
                    gpu::runtime_status().renderer);
         }
 
-        // The asynchronous tree worker is currently disabled: it competes with the renderer for
-        // the same GPU and made the frame rate worse. The synchronous GPU tree path is faster in
-        // the full pipeline until tree construction itself is cheaper.
         cpu_layout_engine physics(thread_pool, &gpu);
         puzzle_registry registry;
         register_builtin_puzzles(registry);
@@ -142,8 +139,9 @@ auto ui_mode(const cli_options& options) -> int
 
         int fps = 0;
         int ups = 0;                 // Read from physics
-        Vector3 mass_center;         // Read from physics
-        std::vector<Vector3> masses; // Read from physics
+        Vector3 mass_center{};       // Read from physics
+        std::vector<Vector3> masses; // Read from physics (CPU mode / picking)
+        gpu_positions_view gpu_view{};
         size_t mass_count = 0;
         size_t spring_count = 0;
         float physics_step_ms = 0.0f;
@@ -176,10 +174,17 @@ auto ui_mode(const cli_options& options) -> int
             input.handle_input();
             state.poll_search();
 
-// Read positions from physics thread
+            physics.state.current_index.store(state.get_current_index(), std::memory_order_relaxed);
+            physics.state.need_cpu_positions.store(
+                (input.mouse_in_graph_pane() && IsKeyDown(KEY_Q)) || input.connect_solutions,
+                std::memory_order_relaxed);
+
+// Read positions / zero-copy GPU VBO handle from physics thread
 #ifdef TRACY
             FrameMarkStart("MainThreadConsumeLock");
 #endif
+            bool masses_updated = false;
+            GLsync gpu_vbo_fence = nullptr;
             {
 #ifdef TRACY
                 std::unique_lock<LockableBase(std::mutex)> lock(physics.state.data_mtx);
@@ -204,26 +209,40 @@ auto ui_mode(const cli_options& options) -> int
                 physics_gpu_step_ms = physics.state.gpu_step_ms;
                 physics_integrate_ms = physics.state.integrate_ms;
 
-                // Take ownership of the published buffer (the physics thread reuses the one we give
-                // back on its next publish), avoiding a 5 MB copy in the render thread.
+                gpu_view.current_pos = physics.state.current_mass_pos;
+                gpu_view.has_current_pos = physics.state.has_current_mass_pos;
+
+                if (physics.state.gpu_vbo_ready) {
+                    gpu_view.vbo_id = physics.state.gpu_vbo_id;
+                    gpu_view.count = physics.state.gpu_vbo_count;
+                    gpu_vbo_fence = static_cast<GLsync>(physics.state.gpu_vbo_fence);
+                    physics.state.gpu_vbo_fence = nullptr;
+                    physics.state.gpu_vbo_ready = false;
+                    physics.state.renderer_vbo_id = gpu_view.vbo_id;
+                }
+
+                // Take ownership of the published CPU buffer when available.
                 if (physics.state.data_ready) {
                     masses.swap(physics.state.masses);
-
                     physics.state.data_ready = false;
-                    physics.state.data_consumed = true;
-
-                    lock.unlock();
-                    // Notify the physics thread that data has been consumed
-                    physics.state.data_consumed_cnd.notify_all();
+                    masses_updated = true;
                 }
+            }
+            if (gpu_vbo_fence != nullptr) {
+                glWaitSync(gpu_vbo_fence, 0, GL_TIMEOUT_IGNORED);
+                glDeleteSync(gpu_vbo_fence);
             }
 #ifdef TRACY
             FrameMarkEnd("MainThreadConsumeLock");
 #endif
 
             // Update the camera after the physics, so target lock is smooth
-            size_t current_index = state.get_current_index();
-            if (masses.size() == state.get_state_count() && masses.size() > current_index) {
+            const size_t current_index = state.get_current_index();
+            if (gpu_view.vbo_id != 0 && gpu_view.count == state.get_state_count() &&
+                gpu_view.has_current_pos) {
+                camera.update(gpu_view.current_pos, mass_center, input.camera_lock,
+                              input.camera_mass_center_lock);
+            } else if (masses.size() == state.get_state_count() && masses.size() > current_index) {
                 const Vector3& current_mass = masses[current_index];
                 camera.update(current_mass, mass_center, input.camera_lock,
                               input.camera_mass_center_lock);
@@ -231,7 +250,7 @@ auto ui_mode(const cli_options& options) -> int
 
             // Rendering
             const auto render_start = std::chrono::high_resolution_clock::now();
-            renderer.render(masses, fps, ups, mass_count, spring_count);
+            renderer.render(masses, masses_updated, gpu_view, fps, ups, mass_count, spring_count);
             const std::chrono::duration<double, std::milli> render_elapsed =
                 std::chrono::high_resolution_clock::now() - render_start;
             render_ms = 0.9 * render_ms + 0.1 * render_elapsed.count();

@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <format>
 #include <optional>
+#include <raygui.h>
 
 namespace
 {
@@ -32,10 +33,13 @@ auto outer_bounds(const puzzle_canvas& canvas) -> Rectangle
 auto draw_digit(const Rectangle& bounds, const int value, const Color color) -> void
 {
     const std::string text = std::to_string(value);
-    const int font_size = std::max(16, static_cast<int>(bounds.height * 0.5f));
-    const int text_width = MeasureText(text.c_str(), font_size);
-    DrawText(text.c_str(), static_cast<int>(bounds.x + (bounds.width - text_width) * 0.5f),
-             static_cast<int>(bounds.y + (bounds.height - font_size) * 0.5f), font_size, color);
+    const Font font = GuiGetFont();
+    const float font_size = std::max(16.0f, bounds.height * 0.5f);
+    const Vector2 size = MeasureTextEx(font, text.c_str(), font_size, 1.0f);
+    DrawTextEx(font, text.c_str(),
+               Vector2{bounds.x + (bounds.width - size.x) * 0.5f,
+                       bounds.y + (bounds.height - size.y) * 0.5f},
+               font_size, 1.0f, color);
 }
 } // namespace
 
@@ -143,9 +147,6 @@ auto sudoku4_presenter::draw_puzzle_controls(puzzle_control_context& context, co
 {
     int current_row = row;
 
-    context.label(0, current_row, 2, 1, "Digit, cell; right-click clears.", color);
-    ++current_row;
-
     for (int digit = 1; digit <= sudoku4_model::DIGITS; ++digit) {
         const int column = (digit - 1) % 2;
         const int line = current_row + (digit - 1) / 2;
@@ -156,10 +157,7 @@ auto sudoku4_presenter::draw_puzzle_controls(puzzle_control_context& context, co
     }
     current_row += 2;
 
-    context.label(0, current_row, 2, 1, std::format("Active digit: {}", active_digit), color);
-    ++current_row;
-
-    if (context.button(0, current_row, 2, 1, "Reset Puzzle (F3)", color)) {
+    if (context.button(0, current_row, 2, 1, "Reset (F3)", color)) {
         active_digit = 1;
         state.edit_starting_state(model.initial_state());
     }

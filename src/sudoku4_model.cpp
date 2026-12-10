@@ -93,104 +93,49 @@ auto sudoku4_model::explore(const state_id start, const state_id current, const 
     const std::uint64_t start_code = code(start);
     const std::uint64_t current_code = code(current);
 
-    states.clear();
-    indices.clear();
-
-    const state_id start_id = insert_code(start_code).first;
-
-    std::vector<state_id> queue;
-    queue.reserve(1u << 14);
-    queue.push_back(start_id);
-
-    std::vector<spring> links;
-    links.reserve(1u << 17);
-
-    size_t head = 0;
-    while (head < queue.size()) {
-        if (observer != nullptr && (head & 0xFFFu) == 0 &&
-            !observer->on_states_explored(queue.size())) {
-            exploration_result result;
-            result.links = std::move(links);
-            result.start = start_id;
-            result.current = start_id;
-            result.complete = false;
-            result.cancelled = true;
-            return result;
-        }
-
-        const state_id id = queue[head++];
-        const std::uint64_t state = states[id];
-
-        std::array<int, SIZE> row_masks{};
-        std::array<int, SIZE> col_masks{};
-        std::array<int, SIZE> box_masks{};
-        for (int cell = 0; cell < CELLS; ++cell) {
-            const int value = value_from_code(state, cell);
-            if (value == 0) {
-                continue;
-            }
-            const int row = cell / SIZE;
-            const int col = cell % SIZE;
-            const int box = (row / BOX) * BOX + col / BOX;
-            const int bit = 1 << value;
-            row_masks[static_cast<size_t>(row)] |= bit;
-            col_masks[static_cast<size_t>(col)] |= bit;
-            box_masks[static_cast<size_t>(box)] |= bit;
-        }
-
-        for (int cell = 0; cell < CELLS; ++cell) {
-            if (is_given(cell)) {
-                continue;
-            }
-
-            const int row = cell / SIZE;
-            const int col = cell % SIZE;
-            const int box = (row / BOX) * BOX + col / BOX;
-            const int value = value_from_code(state, cell);
-
-            if (value != 0) {
-                const std::uint64_t next_state = set_cell(state, cell, 0);
-                const auto [next_id, inserted] = insert_code(next_state);
-                if (inserted) {
-                    queue.push_back(next_id);
+    return explore_coded_bfs(
+        states, indices, start_code, current_code, false, 1u << 14, 1u << 17, observer,
+        [&](const std::uint64_t state, auto&& emit)
+        {
+            std::array<int, SIZE> row_masks{};
+            std::array<int, SIZE> col_masks{};
+            std::array<int, SIZE> box_masks{};
+            for (int cell = 0; cell < CELLS; ++cell) {
+                const int value = value_from_code(state, cell);
+                if (value == 0) {
+                    continue;
                 }
-                if (id < next_id) {
-                    links.emplace_back(id, next_id);
-                }
-                continue;
+                const int row = cell >> 2;
+                const int col = cell & 3;
+                const int box = (row & 2) | (col >> 1);
+                const int bit = 1 << value;
+                row_masks[static_cast<size_t>(row)] |= bit;
+                col_masks[static_cast<size_t>(col)] |= bit;
+                box_masks[static_cast<size_t>(box)] |= bit;
             }
 
-            for (int digit = 1; digit <= DIGITS; ++digit) {
-                const int bit = 1 << digit;
-                if ((row_masks[static_cast<size_t>(row)] & bit) != 0 ||
-                    (col_masks[static_cast<size_t>(col)] & bit) != 0 ||
-                    (box_masks[static_cast<size_t>(box)] & bit) != 0) {
+            for (int cell = 0; cell < CELLS; ++cell) {
+                if (is_given(cell)) {
+                    continue;
+                }
+                const int value = value_from_code(state, cell);
+                if (value != 0) {
+                    emit(set_cell(state, cell, 0));
                     continue;
                 }
 
-                const std::uint64_t next_state = set_cell(state, cell, digit);
-                const auto [next_id, inserted] = insert_code(next_state);
-                if (inserted) {
-                    queue.push_back(next_id);
-                }
-                if (id < next_id) {
-                    links.emplace_back(id, next_id);
+                const int row = cell >> 2;
+                const int col = cell & 3;
+                const int box = (row & 2) | (col >> 1);
+                const int used = row_masks[static_cast<size_t>(row)] |
+                    col_masks[static_cast<size_t>(col)] | box_masks[static_cast<size_t>(box)];
+                for (int digit = 1; digit <= DIGITS; ++digit) {
+                    if ((used & (1 << digit)) == 0) {
+                        emit(set_cell(state, cell, digit));
+                    }
                 }
             }
-        }
-    }
-
-    // The current state is normally reached by the BFS. Inserting it again is harmless and keeps
-    // the model usable if a caller supplies a state outside the explored component.
-    const state_id current_id = insert_code(current_code).first;
-
-    exploration_result result;
-    result.links = std::move(links);
-    result.start = start_id;
-    result.current = current_id;
-    result.complete = true;
-    result.directed = false;
-    return result;
+        });
 }
 
 auto sudoku4_model::code(const state_id id) const -> std::uint64_t
@@ -343,14 +288,11 @@ auto sudoku4_model::can_place(const std::uint64_t state, const int cell, const i
 
 auto sudoku4_model::insert_code(const std::uint64_t state) -> std::pair<state_id, bool>
 {
-    if (const auto it = indices.find(state); it != indices.end()) {
-        return {it->second, false};
+    auto [it, inserted] = indices.emplace(state, states.size());
+    if (inserted) {
+        states.push_back(state);
     }
-
-    const state_id id = states.size();
-    states.push_back(state);
-    indices.emplace(state, id);
-    return {id, true};
+    return {it->second, inserted};
 }
 
 auto sudoku4_model::givens_string() const -> std::string

@@ -67,14 +67,39 @@ auto renderer::ensure_edge_buffers(const size_t mass_count, const size_t index_c
     rlDisableVertexBuffer();
     rlDisableVertexArray();
 
-    // Same for the billboard quad VAO.
-    rlEnableVertexArray(quad_instance.vaoId);
-    rlEnableVertexBuffer(edge_position_vbo_id);
-    rlSetVertexAttribute(INSTANCE_POSITION_ATTR, 3, RL_FLOAT, false, sizeof(Vector3), 0);
-    rlEnableVertexAttribute(INSTANCE_POSITION_ATTR);
-    rlSetVertexAttributeDivisor(INSTANCE_POSITION_ATTR, 1);
-    rlDisableVertexBuffer();
     rlDisableVertexArray();
+    bound_position_vbo_id = 0;
+    bound_position_stride = 0;
+}
+
+auto renderer::bind_position_vbo(const unsigned int vbo_id, const int stride) -> void
+{
+    if (vbo_id == bound_position_vbo_id && stride == bound_position_stride) {
+        return;
+    }
+
+    glBindVertexArray(edge_vao_id);
+    glBindBuffer(GL_ARRAY_BUFFER, vbo_id);
+    glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, stride, nullptr);
+    glEnableVertexAttribArray(0);
+
+    glBindVertexArray(cube_instance.vaoId);
+    glBindBuffer(GL_ARRAY_BUFFER, vbo_id);
+    glVertexAttribPointer(INSTANCE_POSITION_ATTR, 3, GL_FLOAT, GL_FALSE, stride, nullptr);
+    glEnableVertexAttribArray(INSTANCE_POSITION_ATTR);
+    glVertexAttribDivisor(INSTANCE_POSITION_ATTR, 1);
+
+    glBindVertexArray(quad_instance.vaoId);
+    glBindBuffer(GL_ARRAY_BUFFER, vbo_id);
+    glVertexAttribPointer(INSTANCE_POSITION_ATTR, 3, GL_FLOAT, GL_FALSE, stride, nullptr);
+    glEnableVertexAttribArray(INSTANCE_POSITION_ATTR);
+    glVertexAttribDivisor(INSTANCE_POSITION_ATTR, 1);
+
+    glBindBuffer(GL_ARRAY_BUFFER, 0);
+    glBindVertexArray(0);
+
+    bound_position_vbo_id = vbo_id;
+    bound_position_stride = stride;
 }
 
 auto renderer::ensure_color_buffer(const size_t count) -> void
@@ -129,18 +154,21 @@ auto renderer::ensure_size_buffer(const size_t count) -> void
     bind_size(quad_instance.vaoId);
 }
 
-auto renderer::draw_mass_springs(const std::vector<Vector3>& masses) -> void
+auto renderer::draw_mass_springs(const std::vector<Vector3>& masses, const bool masses_updated,
+                                 const gpu_positions_view& gpu_view) -> void
 {
 #ifdef TRACY
     ZoneScoped;
 #endif
 
-    if (masses.size() != state.get_state_count()) {
-        // Because the physics run in a different thread, it might need time to catch up
+    const size_t state_count = state.get_state_count();
+    const bool use_gpu_vbo = gpu_view.vbo_id != 0 && gpu_view.count == state_count;
+    const bool have_cpu_masses = masses.size() == state_count;
+    if (!use_gpu_vbo && !have_cpu_masses) {
         return;
     }
 
-    // Upload the per-mass positions and rebuild the static edge index list when the graph changes
+    // Bind the zero-copy GPU position VBO (stride 16 = vec4) or upload CPU positions (stride 12).
     {
 #ifdef TRACY
         ZoneNamedN(prepare_edge_buffers, "PrepareEdgeBuffers", true);
@@ -168,10 +196,18 @@ auto renderer::draw_mass_springs(const std::vector<Vector3>& masses) -> void
             edge_last_stride = stride;
         }
 
-        ensure_edge_buffers(masses.size(), edge_index_count);
+        ensure_edge_buffers(use_gpu_vbo ? 1 : state_count, edge_index_count);
 
-        rlUpdateVertexBuffer(edge_position_vbo_id, masses.data(),
-                             static_cast<int>(masses.size() * sizeof(Vector3)), 0);
+        if (use_gpu_vbo) {
+            bind_position_vbo(gpu_view.vbo_id, static_cast<int>(4 * sizeof(float)));
+        } else {
+            const bool need_upload = masses_updated || bound_position_vbo_id != edge_position_vbo_id;
+            bind_position_vbo(edge_position_vbo_id, static_cast<int>(sizeof(Vector3)));
+            if (need_upload && !masses.empty()) {
+                rlUpdateVertexBuffer(edge_position_vbo_id, masses.data(),
+                                     static_cast<int>(masses.size() * sizeof(Vector3)), 0);
+            }
+        }
 
         if (rebuild_indices) {
             if (edge_index_count > 0) {
@@ -192,7 +228,7 @@ auto renderer::draw_mass_springs(const std::vector<Vector3>& masses) -> void
 
         connections.clear();
         connections.reserve(state.get_target_count());
-        if (input.connect_solutions) {
+        if (input.connect_solutions && have_cpu_masses) {
             for (const size_t& _state : state.get_winning_indices()) {
                 const Vector3& current_mass = masses[state.get_current_index()];
                 const Vector3& winning_mass = masses[_state];
@@ -209,14 +245,11 @@ auto renderer::draw_mass_springs(const std::vector<Vector3>& masses) -> void
 
         const simulation_settings cfg = get_settings();
         if (cfg.draw_nodes) {
-            ensure_color_buffer(masses.size());
+            ensure_color_buffer(state_count);
             const float half_vertex = cfg.vertex_size / 2.0f;
 
-            // Collisions
-            // TODO: This would benefit greatly from a spatial data structure.
-            //       Would it be worth to copy the octree from the physics thread?
             input.collision_mass = -1;
-            if (input.mouse_in_graph_pane() && IsKeyDown(KEY_Q)) {
+            if (have_cpu_masses && input.mouse_in_graph_pane() && IsKeyDown(KEY_Q)) {
 #ifdef TRACY
                 ZoneNamedN(mass_collisions, "MassCollisions", true);
 #endif
@@ -224,7 +257,6 @@ auto renderer::draw_mass_springs(const std::vector<Vector3>& masses) -> void
                     GetMousePosition() -
                         Vector2(static_cast<float>(right_pane_x()), COMPACT_MENU_HEIGHT),
                     camera.camera, graph_target.texture.width, graph_target.texture.height);
-                // Ray collision hit info
 
                 size_t mass = 0;
                 for (const auto& [x, y, z] : masses) {
@@ -240,9 +272,11 @@ auto renderer::draw_mass_springs(const std::vector<Vector3>& masses) -> void
                 }
             }
 
-            // Colors only depend on the displayed state and options, not on the positions. Rebuild
-            // only when one of those actually changed (moves, selection, graph, display toggles).
-            const bool rebuild_colors = !colors_valid || color_mass_count != masses.size() ||
+            // Colors and per-node sizes only depend on the displayed state and options, not on
+            // positions. Rebuild both together in one pass when any of those actually changed.
+            const auto size_changed = [](const float a, const float b)
+            { return std::fabs(a - b) > 1e-6f; };
+            const bool rebuild_visuals = !colors_valid || color_mass_count != state_count ||
                 color_total_moves != state.get_total_moves() ||
                 color_starting_index != state.get_starting_index() ||
                 color_target_count != state.get_target_count() ||
@@ -252,13 +286,16 @@ auto renderer::draw_mass_springs(const std::vector<Vector3>& masses) -> void
                 color_mark_solutions != input.mark_solutions ||
                 color_mark_path != input.mark_path ||
                 color_by_distance_cached != input.color_by_distance ||
-                color_generation != state.generation();
+                color_generation != state.generation() ||
+                size_changed(size_vertex_cached, cfg.vertex_size) ||
+                size_changed(size_solution_cached, cfg.solution_node_size) ||
+                size_changed(size_visited_cached, cfg.visited_node_size);
 
-            if (rebuild_colors) {
-                colors.clear();
-                colors.reserve(masses.size());
+            if (rebuild_visuals) {
+                ensure_size_buffer(state_count);
+                colors.resize(state_count);
+                node_sizes.resize(state_count);
 
-                // Find max distance to interpolate colors in the given [0, max] range
                 int max_distance = 0;
                 const std::vector<int>& distances = state.get_distances();
                 for (const int distance : distances) {
@@ -273,50 +310,59 @@ auto renderer::draw_mass_springs(const std::vector<Vector3>& masses) -> void
                         ? 1.0f - static_cast<float>(distance) / static_cast<float>(max_distance)
                         : 1.0f;
 
-                    Color result;
-                    result.r = static_cast<u8>((1 - weight) * from.r + weight * to.r);
-                    result.g = static_cast<u8>((1 - weight) * from.g + weight * to.g);
-                    result.b = static_cast<u8>((1 - weight) * from.b + weight * to.b);
-                    result.a = static_cast<u8>((1 - weight) * from.a + weight * to.a);
-
-                    return result;
+                    return Color{
+                        static_cast<u8>((1.0f - weight) * from.r + weight * to.r),
+                        static_cast<u8>((1.0f - weight) * from.g + weight * to.g),
+                        static_cast<u8>((1.0f - weight) * from.b + weight * to.b),
+                        static_cast<u8>((1.0f - weight) * from.a + weight * to.a),
+                    };
                 };
 
-                size_t mass = 0;
-                for ([[maybe_unused]] const auto& position : masses) {
-                    // Normal vertex
+                const bool mark_sol = input.mark_solutions || input.mark_path;
+                const bool has_distances =
+                    input.color_by_distance && distances.size() == state_count;
+                const auto& winning = state.get_winning_indices();
+                const auto& path = state.get_path_indices();
+                const auto& visits = state.get_visit_counts();
+                const size_t start_idx = state.get_starting_index();
+
+                for (size_t mass = 0; mass < state_count; ++mass) {
                     Color c = VERTEX_COLOR;
-                    if ((input.mark_solutions || input.mark_path) &&
-                        state.get_winning_indices().contains(mass)) {
-                        // Winning vertex
+                    float sz = cfg.vertex_size;
+
+                    if (mark_sol && winning.contains(mass)) {
                         c = VERTEX_TARGET_COLOR;
-                    } else if ((input.mark_solutions || input.mark_path) &&
-                               state.get_path_indices().contains(mass)) {
-                        // Path vertex
+                        sz = cfg.solution_node_size;
+                    } else if (mark_sol && path.contains(mass)) {
                         c = VERTEX_PATH_COLOR;
-                    } else if (mass == state.get_starting_index()) {
-                        // Starting vertex
+                        sz = cfg.solution_node_size;
+                    } else if (mass == start_idx) {
                         c = VERTEX_START_COLOR;
-                    } else if (state.get_visit_counts().at(mass) > 0) {
-                        // Visited vertex
+                        sz = cfg.visited_node_size;
+                    } else if (visits[mass] > 0) {
                         c = VERTEX_VISITED_COLOR;
-                    } else if (input.color_by_distance && distances.size() == masses.size()) {
+                        sz = cfg.visited_node_size;
+                    } else if (has_distances) {
                         c = lerp_color(VERTEX_FARTHEST_COLOR, VERTEX_CLOSEST_COLOR,
-                                       static_cast<int>(distances[mass]));
+                                       distances[mass]);
                     }
                     if (mass == input.collision_mass) {
                         c = RED;
                     }
 
-                    // Current vertex is drawn as individual cube to increase its size
-                    colors.emplace_back(c);
-                    ++mass;
+                    colors[mass] = c;
+                    node_sizes[mass] = sz;
                 }
 
-                rlUpdateVertexBuffer(color_vbo_id, colors.data(), colors.size() * sizeof(Color), 0);
+                if (!colors.empty()) {
+                    rlUpdateVertexBuffer(color_vbo_id, colors.data(),
+                                         static_cast<int>(colors.size() * sizeof(Color)), 0);
+                    rlUpdateVertexBuffer(size_vbo_id, node_sizes.data(),
+                                         static_cast<int>(node_sizes.size() * sizeof(float)), 0);
+                }
 
                 colors_valid = true;
-                color_mass_count = masses.size();
+                color_mass_count = state_count;
                 color_total_moves = state.get_total_moves();
                 color_starting_index = state.get_starting_index();
                 color_target_count = state.get_target_count();
@@ -327,40 +373,6 @@ auto renderer::draw_mass_springs(const std::vector<Vector3>& masses) -> void
                 color_mark_path = input.mark_path;
                 color_by_distance_cached = input.color_by_distance;
                 color_generation = state.generation();
-            }
-
-            const auto size_changed = [](const float a, const float b)
-            { return std::fabs(a - b) > 1e-6f; };
-            const bool rebuild_sizes = rebuild_colors || !node_sizes_valid ||
-                size_mass_count != masses.size() ||
-                size_changed(size_vertex_cached, cfg.vertex_size) ||
-                size_changed(size_solution_cached, cfg.solution_node_size) ||
-                size_changed(size_visited_cached, cfg.visited_node_size);
-            if (rebuild_sizes) {
-                ensure_size_buffer(masses.size());
-                node_sizes.resize(masses.size());
-
-                const auto same_color = [](const Color a, const Color b)
-                { return a.r == b.r && a.g == b.g && a.b == b.b && a.a == b.a; };
-
-                for (size_t i = 0; i < node_sizes.size(); ++i) {
-                    const Color c = colors[i];
-                    if (same_color(c, VERTEX_TARGET_COLOR) || same_color(c, VERTEX_PATH_COLOR)) {
-                        node_sizes[i] = cfg.solution_node_size;
-                    } else if (same_color(c, VERTEX_VISITED_COLOR) ||
-                               same_color(c, VERTEX_START_COLOR)) {
-                        node_sizes[i] = cfg.visited_node_size;
-                    } else {
-                        node_sizes[i] = cfg.vertex_size;
-                    }
-                }
-
-                if (!node_sizes.empty()) {
-                    rlUpdateVertexBuffer(size_vbo_id, node_sizes.data(),
-                                         node_sizes.size() * sizeof(float), 0);
-                }
-                node_sizes_valid = true;
-                size_mass_count = masses.size();
                 size_vertex_cached = cfg.vertex_size;
                 size_solution_cached = cfg.solution_node_size;
                 size_visited_cached = cfg.visited_node_size;
@@ -433,7 +445,7 @@ auto renderer::draw_mass_springs(const std::vector<Vector3>& masses) -> void
                 glBindVertexArray(quad_instance.vaoId);
                 glDrawElementsInstanced(GL_TRIANGLES, quad_instance.triangleCount * 3,
                                         GL_UNSIGNED_SHORT, nullptr,
-                                        static_cast<GLsizei>(masses.size()));
+                                        static_cast<GLsizei>(state_count));
                 glBindVertexArray(0);
                 rlEnableBackfaceCulling();
 
@@ -448,7 +460,7 @@ auto renderer::draw_mass_springs(const std::vector<Vector3>& masses) -> void
                 glBindVertexArray(cube_instance.vaoId);
                 glDrawElementsInstanced(GL_TRIANGLES, cube_instance.triangleCount * 3,
                                         GL_UNSIGNED_SHORT, nullptr,
-                                        static_cast<GLsizei>(masses.size()));
+                                        static_cast<GLsizei>(state_count));
                 glBindVertexArray(0);
 
                 rlDisableShader();
@@ -470,11 +482,12 @@ auto renderer::draw_mass_springs(const std::vector<Vector3>& masses) -> void
 
     // Mark current state
     const size_t current_index = state.get_current_index();
-    if (masses.size() > current_index) {
-        const Vector3& current_mass = masses[current_index];
+    const bool draw_current = (use_gpu_vbo && gpu_view.has_current_pos) ||
+        (have_cpu_masses && masses.size() > current_index);
+    if (draw_current) {
+        const Vector3 current_mass =
+            (use_gpu_vbo && gpu_view.has_current_pos) ? gpu_view.current_pos : masses[current_index];
         const simulation_settings cfg = get_settings();
-        // In the planar view a cube is seen face-on and would cover a large part of the layout, so
-        // keep the current-state marker close to the normal node scale there.
         const float size = cfg.planar_graph ? cfg.vertex_size * 3.0f : cfg.visited_node_size * 2.0f;
         DrawCube(current_mass, size, size, size, VERTEX_CURRENT_COLOR);
     }
@@ -490,7 +503,7 @@ auto renderer::draw_board_pane() const -> void
 #endif
 
     BeginTextureMode(board_target);
-    ClearBackground(RAYWHITE);
+    ClearBackground(Color{244, 246, 249, 255});
 
     gui.draw_board();
 
@@ -504,7 +517,7 @@ auto renderer::draw_menu() const -> void
 #endif
 
     BeginTextureMode(menu_target);
-    ClearBackground(RAYWHITE);
+    ClearBackground(Color{236, 240, 245, 255});
 
     gui.draw_main_menu();
 
@@ -526,11 +539,12 @@ auto renderer::draw_textures(const int fps, const int ups, const size_t mass_cou
                    Rectangle(0, 0, graph_target.texture.width, -graph_target.texture.height),
                    Vector2(static_cast<float>(right_pane_x()), COMPACT_MENU_HEIGHT), WHITE);
 
-    // Draw borders
-    DrawRectangleLinesEx(Rectangle(0, 0, GetScreenWidth(), COMPACT_MENU_HEIGHT), 1.0f, BLACK);
-    DrawRectangleLinesEx(controls_pane_bounds(), 1.0f, BLACK);
-    DrawRectangleLinesEx(board_pane_bounds(), 1.0f, BLACK);
-    DrawRectangleLinesEx(graph_pane_bounds(), 1.0f, BLACK);
+    // Subtle pane separators instead of harsh black boxes.
+    constexpr Color divider{198, 206, 216, 255};
+    DrawLine(0, COMPACT_MENU_HEIGHT, GetScreenWidth(), COMPACT_MENU_HEIGHT, divider);
+    DrawLine(right_pane_x(), COMPACT_MENU_HEIGHT, right_pane_x(), GetScreenHeight(), divider);
+    DrawLine(0, COMPACT_MENU_HEIGHT + controls_pane_height(), right_pane_x(),
+             COMPACT_MENU_HEIGHT + controls_pane_height(), divider);
 
     gui.draw(fps, ups, mass_count, spring_count);
 
@@ -557,14 +571,15 @@ auto renderer::renderer_memory() const -> memory_usage
     return usage;
 }
 
-auto renderer::render(const std::vector<Vector3>& masses, const int fps, const int ups,
+auto renderer::render(const std::vector<Vector3>& masses, const bool masses_updated,
+                      const gpu_positions_view& gpu_view, const int fps, const int ups,
                       const size_t mass_count, const size_t spring_count) -> void
 {
     update_texture_sizes();
     const memory_usage memory = renderer_memory();
     gui.set_renderer_memory(memory.renderer_cpu, memory.renderer_gpu);
 
-    draw_mass_springs(masses);
+    draw_mass_springs(masses, masses_updated, gpu_view);
     draw_board_pane();
     draw_menu();
     draw_textures(fps, ups, mass_count, spring_count);

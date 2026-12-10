@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <format>
 #include <optional>
+#include <raygui.h>
 
 namespace
 {
@@ -152,8 +153,8 @@ auto hanoi_presenter::draw_board(const puzzle_canvas& canvas, state_manager& sta
     if (selected_peg >= 0) {
         const int disk = model.top_disk(id, selected_peg);
         if (disk >= 0) {
-            DrawText(TextFormat("Selected disk %d", disk + 1), static_cast<int>(area.x + 12.0f),
-                     static_cast<int>(area.y + 10.0f), 20, DARKGRAY);
+            DrawTextEx(GuiGetFont(), TextFormat("Selected disk %d", disk + 1),
+                       Vector2{area.x + 12.0f, area.y + 10.0f}, 19.0f, 1.0f, DARKGRAY);
         }
     }
 }
@@ -163,9 +164,6 @@ auto hanoi_presenter::draw_puzzle_controls(puzzle_control_context& context, cons
                                            input_handler& input) -> int
 {
     int current_row = row;
-
-    context.label(0, current_row, 2, 1, "Click a peg, then another peg.", color);
-    ++current_row;
 
     if (context.button(0, current_row, 1, 1, "Reset (F3)", color)) {
         selected_peg = -1;

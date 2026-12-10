@@ -1,9 +1,16 @@
 #include "eight_puzzle_model.hpp"
 
 #include <array>
+#include <bit>
 #include <cstdlib>
 #include <format>
+#include <limits>
 #include <random>
+
+namespace
+{
+constexpr std::uint32_t UNSEEN_STATE = std::numeric_limits<std::uint32_t>::max();
+}
 
 eight_puzzle_model::eight_puzzle_model()
 {
@@ -13,7 +20,7 @@ eight_puzzle_model::eight_puzzle_model()
 auto eight_puzzle_model::configure() -> void
 {
     states.clear();
-    indices.clear();
+    rank_to_id.clear();
 }
 
 auto eight_puzzle_model::state_count() const -> size_t
@@ -23,9 +30,8 @@ auto eight_puzzle_model::state_count() const -> size_t
 
 auto eight_puzzle_model::memory_bytes() const -> size_t
 {
-    constexpr size_t entry_overhead = 32;
     return states.capacity() * sizeof(std::uint64_t) +
-        indices.size() * (sizeof(std::uint64_t) + sizeof(size_t) + entry_overhead);
+        rank_to_id.capacity() * sizeof(std::uint32_t);
 }
 
 auto eight_puzzle_model::is_goal(const state_id id) const -> bool
@@ -73,7 +79,7 @@ auto eight_puzzle_model::reset_to(const state_id id) -> state_id
 {
     const std::uint64_t state = code(id);
     states.clear();
-    indices.clear();
+    rank_to_id.clear();
     return find_or_insert(state);
 }
 
@@ -88,28 +94,44 @@ auto eight_puzzle_model::explore(const state_id start, const state_id current,
 {
     (void)pool;
 
+    // Precomputed orthogonal neighbors for each cell of the 3x3 board (-1 terminated).
+    constexpr std::array<std::array<int, 4>, CELLS> NEIGHBORS = {{
+        {1, 3, -1, -1},
+        {0, 2, 4, -1},
+        {1, 5, -1, -1},
+        {0, 4, 6, -1},
+        {1, 3, 5, 7},
+        {2, 4, 8, -1},
+        {3, 7, -1, -1},
+        {4, 6, 8, -1},
+        {5, 7, -1, -1},
+    }};
+
     const std::uint64_t start_code = code(start);
     const std::uint64_t current_code = code(current);
 
     states.clear();
-    indices.clear();
+    states.reserve(181'440);
+    rank_to_id.assign(RANK_SPACE, UNSEEN_STATE);
 
-    const state_id start_id = insert_code(start_code).first;
+    const auto insert = [&](const std::uint64_t state) -> state_id
+    {
+        const std::uint32_t r = rank_code(state);
+        std::uint32_t& slot = rank_to_id[r];
+        if (slot == UNSEEN_STATE) {
+            slot = static_cast<std::uint32_t>(states.size());
+            states.push_back(state);
+        }
+        return slot;
+    };
 
-    std::vector<state_id> queue;
-    queue.reserve(1u << 18);
-    queue.push_back(start_id);
-
+    const state_id start_id = insert(start_code);
     std::vector<spring> links;
-    links.reserve(1u << 19);
+    links.reserve(241'920);
 
-    constexpr std::array<std::pair<int, int>, 4> directions = {std::pair{0, -1}, std::pair{1, 0},
-                                                               std::pair{0, 1}, std::pair{-1, 0}};
-
-    size_t head = 0;
-    while (head < queue.size()) {
+    for (size_t head = 0; head < states.size(); ++head) {
         if (observer != nullptr && (head & 0xFFFu) == 0 &&
-            !observer->on_states_explored(queue.size())) {
+            !observer->on_states_explored(states.size())) {
             exploration_result result;
             result.links = std::move(links);
             result.start = start_id;
@@ -118,35 +140,20 @@ auto eight_puzzle_model::explore(const state_id start, const state_id current,
             result.cancelled = true;
             return result;
         }
-
-        const state_id id = queue[head++];
-        const std::uint64_t state = states[id];
+        const std::uint64_t state = states[head];
         const int blank = blank_from_code(state);
-        const int blank_x = blank % SIZE;
-        const int blank_y = blank / SIZE;
-
-        for (const auto& [dx, dy] : directions) {
-            const int x = blank_x + dx;
-            const int y = blank_y + dy;
-            if (x < 0 || x >= SIZE || y < 0 || y >= SIZE) {
-                continue;
+        for (const int target : NEIGHBORS[static_cast<size_t>(blank)]) {
+            if (target < 0) {
+                break;
             }
-
-            const int target = y * SIZE + x;
-            const std::uint64_t next_state = swap_cells(state, blank, target);
-            const auto [next_id, inserted] = insert_code(next_state);
-            if (inserted) {
-                queue.push_back(next_id);
-            }
-            if (id < next_id) {
-                links.emplace_back(id, next_id);
+            const state_id next_id = insert(swap_cells(state, blank, target));
+            if (head < next_id) {
+                links.emplace_back(head, next_id);
             }
         }
     }
 
-    // The current state is normally reached by the BFS. Inserting it again is harmless and keeps
-    // the model usable if a caller supplies a state outside the explored component.
-    const state_id current_id = insert_code(current_code).first;
+    const state_id current_id = insert(current_code);
 
     exploration_result result;
     result.links = std::move(links);
@@ -343,16 +350,35 @@ auto eight_puzzle_model::swap_cells(const std::uint64_t state, const int first, 
         (first_value << (4u * static_cast<unsigned int>(second)));
 }
 
+auto eight_puzzle_model::rank_code(const std::uint64_t state) -> std::uint32_t
+{
+    static constexpr std::array<std::uint32_t, 9> FACT = {40320, 5040, 720, 120, 24, 6, 2, 1, 1};
+    std::uint32_t rank = 0;
+    unsigned int used = 0;
+    for (int cell = 0; cell < 8; ++cell) {
+        const unsigned int tile =
+            static_cast<unsigned int>((state >> (4u * static_cast<unsigned int>(cell))) & 0xFu);
+        const unsigned int smaller_used =
+            static_cast<unsigned int>(std::popcount(used & ((1u << tile) - 1u)));
+        rank += (tile - smaller_used) * FACT[static_cast<size_t>(cell)];
+        used |= 1u << tile;
+    }
+    return rank;
+}
+
 auto eight_puzzle_model::insert_code(const std::uint64_t state) -> std::pair<state_id, bool>
 {
-    if (const auto it = indices.find(state); it != indices.end()) {
-        return {it->second, false};
+    if (rank_to_id.empty()) {
+        rank_to_id.assign(RANK_SPACE, UNSEEN_STATE);
     }
-
-    const state_id id = states.size();
+    const std::uint32_t r = rank_code(state);
+    std::uint32_t& slot = rank_to_id[r];
+    if (slot != UNSEEN_STATE) {
+        return {slot, false};
+    }
+    slot = static_cast<std::uint32_t>(states.size());
     states.push_back(state);
-    indices.emplace(state, id);
-    return {id, true};
+    return {slot, true};
 }
 
 auto eight_puzzle_model::state_string(const std::uint64_t state) const -> std::string

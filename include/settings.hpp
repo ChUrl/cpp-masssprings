@@ -15,7 +15,7 @@ struct simulation_settings
     float theta;
     float bh_force;
     float softening;
-    int max_depth;        // 6..12, structural: next tree rebuild uses it
+    int max_depth;        // 6..10, structural: next tree rebuild uses it
     int rebuild_interval; // >= 1
     bool async_octree;    // applied on the next physics step
     bool gpu_physics;     // OpenGL compute pipeline; applied on the next physics step

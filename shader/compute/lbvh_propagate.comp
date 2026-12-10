@@ -1,0 +1,80 @@
+#version 430
+
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+struct Node
+{
+    vec3 center;
+    float mass_total;
+    float size_sq;
+    int left;
+    int right;
+    int skip;
+};
+
+struct Box
+{
+    vec4 bmin;
+    vec4 bmax;
+};
+
+layout(std430, binding = 0) coherent buffer Nodes
+{
+    Node nodes[];
+};
+
+layout(std430, binding = 1) coherent buffer Boxes
+{
+    Box boxes[];
+};
+
+layout(std430, binding = 2) readonly buffer Parents
+{
+    int parents[];
+};
+
+layout(std430, binding = 3) coherent buffer Visited
+{
+    uint visited[];
+};
+
+uniform int count;
+
+void main()
+{
+    const int i = int(gl_GlobalInvocationID.x);
+    if (i >= count) {
+        return;
+    }
+
+    int p = parents[(count - 1) + i];
+    while (p >= 0) {
+        // First child to arrive exits; the second child merges both completed subtrees.
+        if (atomicAdd(visited[p], 1u) == 0u) {
+            return;
+        }
+        memoryBarrierBuffer();
+
+        const int left = nodes[p].left;
+        const int right = nodes[p].right;
+
+        const vec3 bmin = min(boxes[left].bmin.xyz, boxes[right].bmin.xyz);
+        const vec3 bmax = max(boxes[left].bmax.xyz, boxes[right].bmax.xyz);
+        const vec3 ext = bmax - bmin;
+        const float max_side = max(ext.x, max(ext.y, ext.z));
+
+        const float ml = nodes[left].mass_total;
+        const float mr = nodes[right].mass_total;
+        const float m = ml + mr;
+        const vec3 center = (nodes[left].center * ml + nodes[right].center * mr) / m;
+
+        boxes[p].bmin = vec4(bmin, 0.0);
+        boxes[p].bmax = vec4(bmax, 0.0);
+        nodes[p].center = center;
+        nodes[p].mass_total = m;
+        nodes[p].size_sq = max_side * max_side;
+
+        memoryBarrierBuffer();
+        p = parents[p];
+    }
+}

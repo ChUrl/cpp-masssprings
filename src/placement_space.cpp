@@ -1,6 +1,7 @@
 #include "placement_space.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <bit>
 #include <cstring>
 #include <functional>
@@ -10,119 +11,8 @@
 
 namespace
 {
-inline auto load_u64(const u8* key, const size_t bytes) -> u64
-{
-    switch (bytes) {
-    case 1:
-        return key[0];
-    case 2:
-        {
-            u16 value = 0;
-            std::memcpy(&value, key, 2);
-            return value;
-        }
-    case 3:
-        {
-            u16 value = 0;
-            std::memcpy(&value, key, 2);
-            return value | (u64(key[2]) << 16);
-        }
-    case 4:
-        {
-            u32 value = 0;
-            std::memcpy(&value, key, 4);
-            return value;
-        }
-    case 5:
-        {
-            u32 value = 0;
-            std::memcpy(&value, key, 4);
-            return value | (u64(key[4]) << 32);
-        }
-    case 6:
-        {
-            u32 value = 0;
-            std::memcpy(&value, key, 4);
-            return value | (u64(key[4]) << 32) | (u64(key[5]) << 40);
-        }
-    case 7:
-        {
-            u32 value = 0;
-            std::memcpy(&value, key, 4);
-            return value | (u64(key[4]) << 32) | (u64(key[5]) << 40) | (u64(key[6]) << 48);
-        }
-    case 8:
-        {
-            u64 value = 0;
-            std::memcpy(&value, key, 8);
-            return value;
-        }
-    default:
-        {
-            u64 value = 0;
-            std::memcpy(&value, key, 8);
-            return value;
-        }
-    }
-}
-
-inline auto store_u64(const u64 value, const size_t bytes, u8* key) -> void
-{
-    switch (bytes) {
-    case 1:
-        key[0] = static_cast<u8>(value);
-        break;
-    case 2:
-        {
-            const auto part = static_cast<u16>(value);
-            std::memcpy(key, &part, 2);
-            break;
-        }
-    case 3:
-        {
-            const auto part = static_cast<u16>(value);
-            std::memcpy(key, &part, 2);
-            key[2] = static_cast<u8>(value >> 16);
-            break;
-        }
-    case 4:
-        {
-            const auto part = static_cast<u32>(value);
-            std::memcpy(key, &part, 4);
-            break;
-        }
-    case 5:
-        {
-            const auto part = static_cast<u32>(value);
-            std::memcpy(key, &part, 4);
-            key[4] = static_cast<u8>(value >> 32);
-            break;
-        }
-    case 6:
-        {
-            const auto part = static_cast<u32>(value);
-            std::memcpy(key, &part, 4);
-            key[4] = static_cast<u8>(value >> 32);
-            key[5] = static_cast<u8>(value >> 40);
-            break;
-        }
-    case 7:
-        {
-            const auto part = static_cast<u32>(value);
-            std::memcpy(key, &part, 4);
-            key[4] = static_cast<u8>(value >> 32);
-            key[5] = static_cast<u8>(value >> 40);
-            key[6] = static_cast<u8>(value >> 48);
-            break;
-        }
-    case 8:
-    default:
-        {
-            std::memcpy(key, &value, 8);
-            break;
-        }
-    }
-}
+using placement_detail::load_le64;
+using placement_detail::mix64;
 
 struct key_words
 {
@@ -133,9 +23,9 @@ struct key_words
 inline auto load_key(const u8* key, const size_t bytes) -> key_words
 {
     key_words words;
-    std::memcpy(&words.lo, key, std::min<size_t>(8, bytes));
+    words.lo = load_le64(key, std::min<size_t>(8, bytes));
     if (bytes > 8) {
-        std::memcpy(&words.hi, key + 8, bytes - 8);
+        words.hi = load_le64(key + 8, bytes - 8);
     }
     return words;
 }
@@ -190,14 +80,6 @@ auto floor_power_of_two(size_t value) -> size_t
     return result;
 }
 
-auto mix64(u64 value) -> u64
-{
-    value += 0x9e3779b97f4a7c15ull;
-    value = (value ^ (value >> 30)) * 0xbf58476d1ce4e5b9ull;
-    value = (value ^ (value >> 27)) * 0x94d049bb133111ebull;
-    return value ^ (value >> 31);
-}
-
 auto repr_less(const std::array<u64, 4>& a, const std::array<u64, 4>& b) -> bool
 {
     for (int i = 3; i >= 0; --i) {
@@ -222,47 +104,25 @@ placement_table::placement_table(const size_t expected, const size_t bytes)
     keys_.reserve(expected * bytes_);
 }
 
-auto placement_table::hash_key(const u8* key, const u64 seed) const -> u64
-{
-    if (bytes_ <= 8) {
-        return mix64(load_u64(key, bytes_) ^ seed);
-    }
-
-    u64 low = 0;
-    u64 high = 0;
-    std::memcpy(&low, key, 8);
-    std::memcpy(&high, key + 8, bytes_ - 8);
-    return mix64(low ^ mix64(high + seed));
-}
-
 auto placement_table::insert(const u8* key) -> u32
 {
     const auto id = static_cast<u32>(size_);
     const size_t offset = keys_.size();
     keys_.resize(offset + bytes_);
-    if (bytes_ <= 8) {
-        store_u64(load_u64(key, bytes_), bytes_, keys_.data() + offset);
-    } else {
-        std::memcpy(keys_.data() + offset, key, bytes_);
-    }
+    std::memcpy(keys_.data() + offset, key, bytes_);
     ++size_;
     built_ = false;
-    keys_released_ = false;
     return id;
 }
 
 namespace
 {
-// Polling interval for the long (single-threaded) perfect-hash construction.
 constexpr size_t INDEX_CHECK_INTERVAL = 1 << 14;
 constexpr size_t INDEX_REPORT_INTERVAL = 1 << 10;
-// The reported progress is permille of the whole construction so that all four
-// passes (bucketing, displacement placement, permutation check, key remap) form
-// one bar. The bands follow their share of the runtime: placement and the final
-// remap are the expensive ones, the check is in between.
-constexpr size_t INDEX_PERMILLE_BUCKETS = 30;
-constexpr size_t INDEX_PERMILLE_PLACEMENT = 370;
-constexpr size_t INDEX_PERMILLE_CHECK = 200;
+constexpr size_t INDEX_PERMILLE_BUCKETS = 80;
+constexpr size_t INDEX_PERMILLE_PLACEMENT = 620;
+constexpr size_t PARALLEL_SHARD_COUNT = 64;
+constexpr size_t PARALLEL_SHARD_THRESHOLD = 65'536;
 
 auto index_permille(const size_t base, const size_t span, const size_t done, const size_t total)
     -> size_t
@@ -271,15 +131,10 @@ auto index_permille(const size_t base, const size_t span, const size_t done, con
 }
 } // namespace
 
-auto placement_table::build_index(std::vector<u32>* ids_to_remap, const std::stop_token stop,
-                                  const index_progress_fn report, void* context) -> bool
+auto placement_table::build_shard(shard& s, const u8* src_keys, u8* dst_keys,
+                                  const size_t shard_count, const std::stop_token& stop,
+                                  const index_progress_fn report, void* context) const -> bool
 {
-    built_ = false;
-    keys_released_ = false;
-    displacements_.clear();
-    occupied_.clear();
-    rank_prefix_.clear();
-
     const auto publish = [report, context](const size_t done, const size_t total)
     {
         if (report != nullptr) {
@@ -287,50 +142,48 @@ auto placement_table::build_index(std::vector<u32>* ids_to_remap, const std::sto
         }
     };
 
-    const size_t count = size_;
-    if (count == 0) {
-        built_ = true;
+    if (shard_count == 0) {
+        s.bucket_mask = 0;
+        s.slot_mask = 0;
+        s.displacements.assign(1, 0);
+        s.occupied.assign(1, 0);
+        s.rank_prefix.assign(2, 0);
         return true;
     }
 
-    // CHD: hash into buckets, find a displacement per bucket, mark the slot
-    // bits, then map occupied slots to dense ids with a rank index.
     const size_t bucket_count =
-        std::max<size_t>(1, floor_power_of_two(std::max<size_t>(1, count / 4)));
-    bucket_mask_ = bucket_count - 1;
+        std::max<size_t>(1, floor_power_of_two(std::max<size_t>(1, shard_count / 4)));
+    s.bucket_mask = static_cast<u32>(bucket_count - 1);
 
+    // Cache h0 once for this shard: eliminates redundant mix64 calls across
+    // histogram, bucket scatter, displacement search, and final key scatter.
+    std::vector<u64> h0s(shard_count);
     std::vector<u32> offsets(bucket_count + 1, 0);
-    for (u32 id = 0; id < count; ++id) {
+    for (u32 id = 0; id < shard_count; ++id) {
         if ((id & (INDEX_CHECK_INTERVAL - 1)) == 0) {
             if (stop.stop_requested()) {
                 return false;
             }
-            publish(index_permille(0, INDEX_PERMILLE_BUCKETS, id, count), 1000);
+            publish(index_permille(0, INDEX_PERMILLE_BUCKETS, id, shard_count), 1000);
         }
-        const size_t bucket = hash_key(key(id), seed_) & bucket_mask_;
-        ++offsets[bucket + 1];
+        const u64 h0 = hash_key(src_keys + static_cast<size_t>(id) * bytes_, master_seed_);
+        h0s[id] = h0;
+        ++offsets[(h0 & s.bucket_mask) + 1];
     }
     for (size_t i = 1; i < offsets.size(); ++i) {
         offsets[i] += offsets[i - 1];
     }
-    std::vector<u32> cursor(offsets.begin(), offsets.end());
-    std::vector<u32> order(count);
-    for (u32 id = 0; id < count; ++id) {
-        if ((id & (INDEX_CHECK_INTERVAL - 1)) == 0 && stop.stop_requested()) {
-            return false;
+    std::vector<u32> order(shard_count);
+    {
+        std::vector<u32> cursor(offsets.begin(), offsets.end());
+        for (u32 id = 0; id < shard_count; ++id) {
+            const size_t bucket = h0s[id] & s.bucket_mask;
+            order[cursor[bucket]++] = id;
         }
-        const size_t bucket = hash_key(key(id), seed_) & bucket_mask_;
-        order[cursor[bucket]++] = id;
     }
-    // The counting-sort cursor is dead from here on. Releasing it before the
-    // placement arrays are allocated keeps the construction peak flat.
-    std::vector<u32>().swap(cursor);
     publish(INDEX_PERMILLE_BUCKETS, 1000);
 
-    // Place the largest buckets first: they are the ones that fail to find a
-    // displacement once the table fills up, so they have to go in while it is
-    // still (nearly) empty. Counting sort by size keeps this linear because
-    // bucket sizes are tiny.
+    // Sort buckets by size descending so the hardest buckets are placed first.
     std::vector<u32> bucket_order(bucket_count);
     {
         size_t max_size = 0;
@@ -350,42 +203,34 @@ auto placement_table::build_index(std::vector<u32>* ids_to_remap, const std::sto
         }
     }
 
-    // Load factor ~0.5 instead of ~0.87. The CHD displacement search is the most
-    // expensive loop of the whole search: at 0.87 most displacement attempts fail
-    // on the first key, and each failure is a dependent, cache-missing bitmap
-    // probe (measured: -31% cycles, -64% branch misses, -26% single-thread time
-    // for a 6.2M-placement space). Going to ~0.25 buys nothing more.
-    size_t slots = next_power_of_two(std::max<size_t>(16, count * 2));
-    // Placement can be restarted when a bucket cannot be placed. The reported
-    // progress counts the restarts as work done, so the bar keeps moving instead
-    // of freezing at the end of the previous attempt.
+    size_t slots = next_power_of_two(std::max<size_t>(16, shard_count * 2));
     size_t placement_round = 0;
+    std::vector<u64> steps(shard_count);
+    std::vector<u32> candidates;
+    std::vector<u64> bases;
+    std::vector<u64> step_vals;
+
     for (int grow = 0; grow < 4; ++grow, slots <<= 1) {
-        slot_mask_ = slots - 1;
+        s.slot_mask = static_cast<u32>(slots - 1);
         for (int attempt = 0; attempt < 8; ++attempt, ++placement_round) {
             if (stop.stop_requested()) {
                 return false;
             }
-            slot_seed_ = seed_ + 0x9e3779b97f4a7c15ull * static_cast<u64>(attempt + 1);
-            displacements_.assign(bucket_count, 0);
-            occupied_.assign((slots + 63) / 64, 0);
+            s.slot_seed = master_seed_ + 0x9e3779b97f4a7c15ull * static_cast<u64>(attempt + 1);
+            for (u32 id = 0; id < shard_count; ++id) {
+                steps[id] = hash_key(src_keys + static_cast<size_t>(id) * bytes_, s.slot_seed);
+            }
 
-            std::vector<u32> candidates;
-            std::vector<u64> bases;
-            std::vector<u64> offsets_per_key;
+            s.displacements.assign(bucket_count, 0);
+            s.occupied.assign((slots + 63) / 64, 0);
+
             bool failed = false;
-            // Walk the buckets from largest to smallest.
             for (size_t step = 0; step < bucket_count && !failed; ++step) {
                 const size_t bucket = bucket_order[bucket_count - 1 - step];
-                if ((step & (INDEX_CHECK_INTERVAL - 1)) == 0) {
-                    if (stop.stop_requested()) {
-                        return false;
-                    }
+                if ((step & (INDEX_CHECK_INTERVAL - 1)) == 0 && stop.stop_requested()) {
+                    return false;
                 }
-                if ((step & (INDEX_REPORT_INTERVAL - 1)) == 0) {
-                    // Work of the current and all previous placement rounds,
-                    // assuming the current one finishes: monotone and it keeps
-                    // advancing through retries.
+                if (report != nullptr && (step & (INDEX_REPORT_INTERVAL - 1)) == 0) {
                     const size_t placed = placement_round * bucket_count + step;
                     publish(index_permille(INDEX_PERMILLE_BUCKETS, INDEX_PERMILLE_PLACEMENT, placed,
                                            placed + bucket_count),
@@ -399,24 +244,20 @@ auto placement_table::build_index(std::vector<u32>* ids_to_remap, const std::sto
                 const u32 bucket_size = end - begin;
                 candidates.resize(bucket_size);
                 bases.resize(bucket_size);
-                offsets_per_key.resize(bucket_size);
+                step_vals.resize(bucket_size);
                 for (u32 j = 0; j < bucket_size; ++j) {
-                    const u8* bucket_key = key(order[begin + j]);
-                    const u64 hash = hash_key(bucket_key, seed_);
-                    bases[j] = hash >> 32;
-                    offsets_per_key[j] = hash_key(bucket_key, slot_seed_);
+                    const u32 key_id = order[begin + j];
+                    bases[j] = h0s[key_id] >> 20;
+                    step_vals[j] = steps[key_id];
                 }
 
                 bool placed = false;
                 for (u32 displacement = 0; displacement < 2048; ++displacement) {
-                    if (stop.stop_requested()) {
-                        return false;
-                    }
                     bool ok = true;
                     for (u32 j = 0; j < bucket_size; ++j) {
                         const auto pos = static_cast<u32>(
-                            (bases[j] + u64(displacement) * offsets_per_key[j]) & slot_mask_);
-                        if (((occupied_[pos >> 6] >> (pos & 63)) & 1u) != 0) {
+                            (bases[j] + u64(displacement) * step_vals[j]) & s.slot_mask);
+                        if (((s.occupied[pos >> 6] >> (pos & 63)) & 1u) != 0) {
                             ok = false;
                             break;
                         }
@@ -434,9 +275,9 @@ auto placement_table::build_index(std::vector<u32>* ids_to_remap, const std::sto
 
                     if (ok) {
                         for (u32 j = 0; j < bucket_size; ++j) {
-                            occupied_[candidates[j] >> 6] |= u64(1) << (candidates[j] & 63);
+                            s.occupied[candidates[j] >> 6] |= u64(1) << (candidates[j] & 63);
                         }
-                        displacements_[bucket] = displacement;
+                        s.displacements[bucket] = displacement;
                         placed = true;
                         break;
                     }
@@ -446,101 +287,43 @@ auto placement_table::build_index(std::vector<u32>* ids_to_remap, const std::sto
                 }
             }
             if (failed) {
-                // A failed round keeps the progress where it is; the next round
-                // starts from the work already spent and moves on from there.
                 continue;
             }
             publish(INDEX_PERMILLE_BUCKETS + INDEX_PERMILLE_PLACEMENT, 1000);
 
-            size_t total = 0;
-            for (const u64 word : occupied_) {
-                total += std::popcount(word);
+            s.rank_prefix.assign((slots + 63) / 64 + 1, 0);
+            u32 running = 0;
+            for (size_t word = 0; word < s.occupied.size(); ++word) {
+                s.rank_prefix[word] = running;
+                running += static_cast<u32>(std::popcount(s.occupied[word]));
             }
-            if (total != count) {
+            s.rank_prefix[s.occupied.size()] = running;
+            if (running != shard_count) {
                 continue;
             }
 
-            rank_prefix_.assign((slots + 63) / 64 + 1, 0);
-            u32 running = 0;
-            for (size_t word = 0; word < occupied_.size(); ++word) {
-                rank_prefix_[word] = running;
-                running += std::popcount(occupied_[word]);
-            }
-            rank_prefix_[occupied_.size()] = running;
-
-            // The rank mapping must be a permutation of [0, count).
-            std::vector<u64> seen((count + 63) / 64, 0);
-            bool permutation = true;
-            for (u32 id = 0; id < count; ++id) {
-                if ((id & (INDEX_CHECK_INTERVAL - 1)) == 0) {
+            // Scatter shard keys directly into rank order using cached h0s and steps
+            // (zero additional mix64 calls).
+            const size_t remap_base = INDEX_PERMILLE_BUCKETS + INDEX_PERMILLE_PLACEMENT;
+            const size_t remap_span = 1000 - remap_base;
+            for (u32 id = 0; id < shard_count; ++id) {
+                if (report != nullptr && (id & (INDEX_CHECK_INTERVAL - 1)) == 0) {
                     if (stop.stop_requested()) {
                         return false;
                     }
-                    publish(index_permille(INDEX_PERMILLE_BUCKETS + INDEX_PERMILLE_PLACEMENT,
-                                           INDEX_PERMILLE_CHECK, id, count),
-                            1000);
+                    publish(index_permille(remap_base, remap_span, id, shard_count), 1000);
                 }
-                const u32 target = lookup(key(id));
-                if (target >= count || ((seen[target >> 6] >> (target & 63)) & 1u) != 0) {
-                    permutation = false;
-                    break;
-                }
-                seen[target >> 6] |= u64(1) << (target & 63);
+                const u64 h0 = h0s[id];
+                const size_t bucket = h0 & s.bucket_mask;
+                const u64 pos =
+                    ((h0 >> 20) + s.displacements[bucket] * steps[id]) & s.slot_mask;
+                const size_t word = pos >> 6;
+                const size_t bit = pos & 63;
+                const u32 local_rank = s.rank_prefix[word] +
+                    static_cast<u32>(std::popcount(s.occupied[word] & ((u64(1) << bit) - 1)));
+                std::memcpy(dst_keys + static_cast<size_t>(local_rank) * bytes_,
+                            src_keys + static_cast<size_t>(id) * bytes_, bytes_);
             }
-            if (!permutation) {
-                continue;
-            }
-
-            // Remap goal ids from insertion order to rank order before the key
-            // array is permuted.
-            if (ids_to_remap != nullptr) {
-                for (u32& id : *ids_to_remap) {
-                    id = lookup(key(id));
-                }
-            }
-
-            // Reorder the dense keys so that key(id) is the key with rank id.
-            // Follow the permutation cycles in place. A partition is often one
-            // huge cycle, so progress and cancellation are tracked inside the
-            // walk, not per cycle start.
-            std::vector<u64> visited((count + 63) / 64, 0);
-            std::array<u8, 16> carry{};
-            size_t moved = 0;
-            for (u32 start = 0; start < count; ++start) {
-                if (((visited[start >> 6] >> (start & 63)) & 1u) != 0) {
-                    continue;
-                }
-                std::memcpy(carry.data(), key(start), bytes_);
-                u32 current = start;
-                while (true) {
-                    if ((moved & (INDEX_CHECK_INTERVAL - 1)) == 0) {
-                        if (stop.stop_requested()) {
-                            return false;
-                        }
-                        publish(index_permille(INDEX_PERMILLE_BUCKETS + INDEX_PERMILLE_PLACEMENT +
-                                                   INDEX_PERMILLE_CHECK,
-                                               1000 - INDEX_PERMILLE_BUCKETS -
-                                                   INDEX_PERMILLE_PLACEMENT - INDEX_PERMILLE_CHECK,
-                                               moved, count),
-                                1000);
-                    }
-                    ++moved;
-                    visited[current >> 6] |= u64(1) << (current & 63);
-                    const u32 destination = lookup(carry.data());
-                    if (destination == start) {
-                        std::memcpy(mutable_key(start), carry.data(), bytes_);
-                        break;
-                    }
-                    std::array<u8, 16> next{};
-                    std::memcpy(next.data(), key(destination), bytes_);
-                    std::memcpy(mutable_key(destination), carry.data(), bytes_);
-                    std::memcpy(carry.data(), next.data(), bytes_);
-                    current = destination;
-                }
-            }
-
-            publish(1000, 1000);
-            built_ = true;
             return true;
         }
     }
@@ -548,35 +331,189 @@ auto placement_table::build_index(std::vector<u32>* ids_to_remap, const std::sto
     return false;
 }
 
-auto placement_table::rank(const size_t position) const -> u32
+auto placement_table::build_index(std::vector<u32>* ids_to_remap, const std::stop_token stop,
+                                  const index_progress_fn report, void* context,
+                                  const threadpool pool) -> bool
 {
-    const size_t word = position >> 6;
-    const size_t bit = position & 63;
-    return rank_prefix_[word] +
-        static_cast<u32>(std::popcount(occupied_[word] & ((u64(1) << bit) - 1)));
-}
+    built_ = false;
+    shards_.clear();
+    shard_mask_ = 0;
 
-auto placement_table::lookup(const u8* key) const -> u32
-{
-    const u64 hash = hash_key(key, seed_);
-    const size_t bucket = hash & bucket_mask_;
-    // The displacement is multiplied by a second, independent hash of the key.
-    // Two keys with the same low hash bits would otherwise be inseparable inside
-    // one bucket, no matter which displacement the bucket picks.
-    const u64 position =
-        ((hash >> 32) + displacements_[bucket] * hash_key(key, slot_seed_)) & slot_mask_;
-    return rank(position);
+    const auto publish = [report, context](const size_t done, const size_t total)
+    {
+        if (report != nullptr) {
+            report(context, done, total);
+        }
+    };
+
+    const size_t count = size_;
+    if (count == 0) {
+        built_ = true;
+        return true;
+    }
+
+    const bool use_parallel = pool && *pool && (*pool)->get_thread_count() >= 2 &&
+        count >= PARALLEL_SHARD_THRESHOLD;
+
+    if (!use_parallel) {
+        shards_.resize(1);
+        shards_[0].base_id = 0;
+        shards_[0].count = static_cast<u32>(count);
+        std::vector<u8> permuted(keys_.size());
+        if (!build_shard(shards_[0], keys_.data(), permuted.data(), count, stop, report, context)) {
+            return false;
+        }
+        if (ids_to_remap != nullptr) {
+            for (u32& id : *ids_to_remap) {
+                id = lookup(key(id));
+            }
+        }
+        keys_.swap(permuted);
+        publish(1000, 1000);
+        built_ = true;
+        return true;
+    }
+
+    // Parallel 64-shard CHD construction: each shard fits inside per-core L2 cache
+    // and builds completely independently across the thread pool.
+    constexpr size_t NUM_SHARDS = PARALLEL_SHARD_COUNT;
+    shards_.assign(NUM_SHARDS, {});
+    shard_mask_ = NUM_SHARDS - 1;
+    const size_t workers = (*pool)->get_thread_count();
+
+    // Pass 1a: parallel per-shard histogram.
+    std::vector<std::array<u32, NUM_SHARDS>> local_hist(workers);
+    for (auto& h : local_hist) {
+        h.fill(0);
+    }
+    (*pool)
+        ->submit_loop(0, workers,
+                      [&](const size_t w)
+                      {
+                          const size_t start = w * count / workers;
+                          const size_t end = (w + 1) * count / workers;
+                          auto& hist = local_hist[w];
+                          for (size_t id = start; id < end; ++id) {
+                              const u64 h0 = hash_key(key(static_cast<u32>(id)), master_seed_);
+                              ++hist[(h0 >> 58) & shard_mask_];
+                          }
+                      },
+                      0)
+        .wait();
+    if (stop.stop_requested()) {
+        return false;
+    }
+
+    std::vector<std::array<u32, NUM_SHARDS>> write_pos(workers);
+    u32 running_base = 0;
+    for (size_t s = 0; s < NUM_SHARDS; ++s) {
+        shards_[s].base_id = running_base;
+        u32 shard_total = 0;
+        for (size_t w = 0; w < workers; ++w) {
+            write_pos[w][s] = running_base + shard_total;
+            shard_total += local_hist[w][s];
+        }
+        shards_[s].count = shard_total;
+        running_base += shard_total;
+    }
+    publish(50, 1000);
+
+    // Pass 1b: parallel scatter into contiguous per-shard ranges.
+    std::vector<u8> sharded_keys(keys_.size());
+    (*pool)
+        ->submit_loop(0, workers,
+                      [&](const size_t w)
+                      {
+                          const size_t start = w * count / workers;
+                          const size_t end = (w + 1) * count / workers;
+                          auto& pos = write_pos[w];
+                          for (size_t id = start; id < end; ++id) {
+                              const u8* src = key(static_cast<u32>(id));
+                              const u64 h0 = hash_key(src, master_seed_);
+                              const u32 dst = pos[(h0 >> 58) & shard_mask_]++;
+                              std::memcpy(sharded_keys.data() + static_cast<size_t>(dst) * bytes_,
+                                          src, bytes_);
+                          }
+                      },
+                      0)
+        .wait();
+    if (stop.stop_requested()) {
+        return false;
+    }
+    publish(120, 1000);
+
+    // Pass 2: build all 64 shards independently in parallel.
+    std::atomic<size_t> next_shard{0};
+    std::atomic<size_t> done_shards{0};
+    std::atomic<bool> any_failed{false};
+    (*pool)
+        ->submit_loop(0, std::min(workers, NUM_SHARDS),
+                      [&](size_t)
+                      {
+                          std::vector<u8> shard_dst;
+                          while (!any_failed.load(std::memory_order_relaxed)) {
+                              const size_t s = next_shard.fetch_add(1, std::memory_order_relaxed);
+                              if (s >= NUM_SHARDS) {
+                                  break;
+                              }
+                              const size_t sc = shards_[s].count;
+                              const size_t byte_off =
+                                  static_cast<size_t>(shards_[s].base_id) * bytes_;
+                              const size_t byte_len = sc * bytes_;
+                              shard_dst.resize(byte_len);
+                              if (!build_shard(shards_[s], sharded_keys.data() + byte_off,
+                                               shard_dst.data(), sc, stop)) {
+                                  any_failed.store(true, std::memory_order_relaxed);
+                                  break;
+                              }
+                              if (byte_len > 0) {
+                                  std::memcpy(sharded_keys.data() + byte_off, shard_dst.data(),
+                                              byte_len);
+                              }
+                              const size_t finished =
+                                  done_shards.fetch_add(1, std::memory_order_relaxed) + 1;
+                              publish(index_permille(120, 830, finished, NUM_SHARDS), 1000);
+                          }
+                      },
+                      0)
+        .wait();
+    if (any_failed.load(std::memory_order_relaxed) || stop.stop_requested()) {
+        return false;
+    }
+
+    // Pass 3: remap goal ids in parallel from original keys_ before swapping.
+    if (ids_to_remap != nullptr && !ids_to_remap->empty()) {
+        const size_t n_remap = ids_to_remap->size();
+        (*pool)
+            ->submit_loop(0, workers,
+                          [&](const size_t w)
+                          {
+                              const size_t start = w * n_remap / workers;
+                              const size_t end = (w + 1) * n_remap / workers;
+                              for (size_t i = start; i < end; ++i) {
+                                  u32& id = (*ids_to_remap)[i];
+                                  id = lookup(key(id));
+                              }
+                          },
+                          0)
+            .wait();
+    }
+
+    keys_.swap(sharded_keys);
+    publish(1000, 1000);
+    built_ = true;
+    return true;
 }
 
 auto placement_table::key_equal(const u8* a, const u8* b) const -> bool
 {
-    return bytes_ <= 8 ? load_u64(a, bytes_) == load_u64(b, bytes_)
+    return bytes_ <= 8 ? load_le64(a, bytes_) == load_le64(b, bytes_)
                        : std::memcmp(a, b, bytes_) == 0;
 }
 
 auto placement_table::find(const u8* key) const -> std::optional<u32>
 {
-    if (!built_ || size_ == 0 || keys_released_) {
+    if (!built_ || size_ == 0) {
         return std::nullopt;
     }
     const u32 id = lookup(key);
@@ -584,16 +521,6 @@ auto placement_table::find(const u8* key) const -> std::optional<u32>
         return id;
     }
     return std::nullopt;
-}
-
-auto placement_table::key(const u32 id) const -> const u8*
-{
-    return keys_.data() + static_cast<size_t>(id) * bytes_;
-}
-
-auto placement_table::mutable_key(const u32 id) -> u8*
-{
-    return keys_.data() + static_cast<size_t>(id) * bytes_;
 }
 
 auto placement_table::size() const -> size_t
@@ -609,18 +536,6 @@ auto placement_table::bytes() const -> size_t
 auto placement_table::index_built() const -> bool
 {
     return built_;
-}
-
-auto placement_table::release_keys() -> void
-{
-    keys_.clear();
-    keys_.shrink_to_fit();
-    keys_released_ = true;
-}
-
-auto placement_table::keys_released() const -> bool
-{
-    return keys_released_;
 }
 
 // ---------------------------------------------------------------------------
@@ -942,7 +857,7 @@ auto placement_space::pack_key(const enumeration_state& state, u8* key) const ->
                 bit += 6;
             }
         }
-        store_u64(word, static_cast<size_t>((bits + 7) / 8), key);
+        std::memcpy(key, &word, static_cast<size_t>((bits + 7) / 8));
         return;
     }
 
@@ -965,7 +880,7 @@ auto placement_space::decode_key(const placement_partition& partition, const u8*
     int bit = 0;
 
     if (partition.blocks <= 10) {
-        const u64 word = load_u64(key, key_bytes(partition.blocks));
+        const u64 word = load_le64(key, key_bytes(partition.blocks));
         for (size_t shape = 0; shape < shapes_.size(); ++shape) {
             counts[shape] = shape == 0 ? 1 : partition.counts[shape - 1];
             for (u8 i = 0; i < counts[shape]; ++i) {
@@ -1001,14 +916,17 @@ auto placement_space::recurse(const placement_partition& partition, const wall_l
                               const std::stop_token& stop, bool& cancelled, const bool pack_keys,
                               emit_fn emit, void* context) const -> void
 {
-    if (cancelled || stop.stop_requested()) {
+    if (cancelled || ((++state.steps & 0xfff) == 0 && stop.stop_requested())) {
         cancelled = true;
         return;
     }
 
-    int cell = pos;
-    while (cell < cells_ && ((occupied >> cell) & 1u) != 0) {
-        ++cell;
+    int cell = cells_;
+    if (pos < cells_) {
+        const u64 free_from = (~occupied) >> pos;
+        if (free_from != 0) {
+            cell = std::min(cells_, pos + std::countr_zero(free_from));
+        }
     }
 
     // Once the last possible target cell has been passed, the target can never
@@ -1019,10 +937,16 @@ auto placement_space::recurse(const placement_partition& partition, const wall_l
 
     const int total_other = static_cast<int>(partition.blocks) - 1;
     if (state.target_cell >= 0 && state.placed_other == total_other) {
-        if (pack_keys) {
-            emit_state(state, emit, context);
-        } else {
-            emit(context, nullptr, state.cells[0][0] == goal_cell_);
+        ++state.emitted;
+        if (state.cells[0][0] == goal_cell_) {
+            state.has_goal = true;
+        }
+        if (emit != nullptr) {
+            if (pack_keys) {
+                emit_state(state, emit, context);
+            } else {
+                emit(context, nullptr, state.cells[0][0] == goal_cell_);
+            }
         }
         return;
     }
@@ -1043,10 +967,9 @@ auto placement_space::recurse(const placement_partition& partition, const wall_l
             state.target_cell = cell;
             state.cells[0][0] = static_cast<u8>(cell);
             state.counts[0] = 1;
-            recurse(partition, layout, cell + 1, occupied | mask,
-                    occupied_cells + std::popcount(mask), skipped, remaining_blocks - 1,
-                    remaining_area - target_area_, state, stop, cancelled, pack_keys, emit,
-                    context);
+            recurse(partition, layout, cell + 1, occupied | mask, occupied_cells + target_area_,
+                    skipped, remaining_blocks - 1, remaining_area - target_area_, state, stop,
+                    cancelled, pack_keys, emit, context);
             state.counts[0] = 0;
             state.target_cell = -1;
         }
@@ -1062,12 +985,13 @@ auto placement_space::recurse(const placement_partition& partition, const wall_l
         if (mask == 0 || (mask & occupied) != 0) {
             continue;
         }
+        const int area = static_cast<int>(shape.area());
         state.cells[group + 1][state.counts[group + 1]] = static_cast<u8>(cell);
         ++state.counts[group + 1];
         ++state.placed_other;
-        recurse(partition, layout, cell + 1, occupied | mask, occupied_cells + std::popcount(mask),
-                skipped, remaining_blocks - 1, remaining_area - static_cast<int>(shape.area()),
-                state, stop, cancelled, pack_keys, emit, context);
+        recurse(partition, layout, cell + 1, occupied | mask, occupied_cells + area, skipped,
+                remaining_blocks - 1, remaining_area - area, state, stop, cancelled, pack_keys,
+                emit, context);
         --state.placed_other;
         --state.counts[group + 1];
     }
@@ -1086,176 +1010,36 @@ auto placement_space::enumerate(const size_t index, const std::stop_token stop, 
         return 0;
     }
 
-    struct forward_context
-    {
-        emit_fn emit = nullptr;
-        void* context = nullptr;
-        size_t count = 0;
-    };
-    forward_context forward{emit, context, 0};
+    const wall_layout& layout = layouts_.at(partition.wall_layout);
+    enumeration_state state;
+    state.target_cell = -1;
+    recurse(partition, layout, 0, layout.mask, layout.wall_cells, 0,
+            static_cast<int>(partition.blocks), static_cast<int>(partition.area), state, stop,
+            cancelled, pack_keys, emit, context);
+    return state.emitted;
+}
 
-    const auto forward_emit = [](void* raw, const u8* key, const bool goal)
-    {
-        auto* ctx = static_cast<forward_context*>(raw);
-        ++ctx->count;
-        ctx->emit(ctx->context, key, goal);
-    };
+auto placement_space::count(const size_t index, const std::stop_token stop, bool& cancelled) const
+    -> std::pair<size_t, bool>
+{
+    const placement_partition& partition = partitions_.at(index);
+    if (partition.blocks == 0) {
+        return {0, false};
+    }
 
     const wall_layout& layout = layouts_.at(partition.wall_layout);
     enumeration_state state;
     state.target_cell = -1;
     recurse(partition, layout, 0, layout.mask, layout.wall_cells, 0,
             static_cast<int>(partition.blocks), static_cast<int>(partition.area), state, stop,
-            cancelled, pack_keys, forward_emit, &forward);
-    return forward.count;
-}
-
-auto placement_space::count(const size_t index, const std::stop_token stop, bool& cancelled) const
-    -> std::pair<size_t, bool>
-{
-    struct count_context
-    {
-        bool goal = false;
-    };
-    count_context context;
-
-    const auto count_emit = [](void* raw, const u8*, const bool goal)
-    {
-        if (goal) {
-            static_cast<count_context*>(raw)->goal = true;
-        }
-    };
-
-    // Counting only needs the number of placements and whether any of them is a
-    // goal, so the packed key is skipped.
-    const size_t count = enumerate(index, stop, count_emit, &context, cancelled, false);
-    return {count, context.goal};
+            cancelled, false, nullptr, nullptr);
+    return {state.emitted, state.has_goal};
 }
 
 auto placement_space::for_each_move(const placement_partition& partition, const u8* key,
                                     move_fn callback, void* context) const -> void
 {
-    // decode_key() fills every entry that is read below, so no zero-init is needed.
-    std::array<std::array<u8, puzzle::MAX_BLOCKS>, MAX_SHAPES> cells;
-    std::array<u8, MAX_SHAPES> counts;
-    decode_key(partition, key, cells, counts);
-
-    u64 occupied = layouts_.at(partition.wall_layout).mask;
-    for (size_t shape = 0; shape < shapes_.size(); ++shape) {
-        for (u8 i = 0; i < counts[shape]; ++i) {
-            occupied |= shapes_[shape].masks[cells[shape][i]];
-        }
-    }
-
-    // Bit offset of every shape group inside the packed key. A group's cells are
-    // sorted and occupy one contiguous 6-bit-per-cell range, so a move can splice
-    // that range instead of repacking the whole key.
-    std::array<size_t, MAX_SHAPES> group_bit{};
-    size_t bit = 0;
-    for (size_t shape = 0; shape < shapes_.size(); ++shape) {
-        group_bit[shape] = bit;
-        bit += 6 * counts[shape];
-    }
-
-    const size_t bytes = key_bytes(partition.blocks);
-    // Keys up to 64 bits use one word and plain 64-bit splicing; wider keys use
-    // 128 bits, because a single group (up to 15 cells = 90 bits) may straddle
-    // the 64-bit boundary.
-    const u64 word = bytes <= 8 ? load_u64(key, bytes) : 0;
-    unsigned __int128 wide = 0;
-    if (bytes > 8) {
-        const key_words words = load_key(key, bytes);
-        wide = (static_cast<unsigned __int128>(words.hi) << 64) | words.lo;
-    }
-
-    u8 moved_key[MAX_KEY_BYTES];
-    std::array<u8, puzzle::MAX_BLOCKS> group{};
-    for (size_t shape = 0; shape < shapes_.size(); ++shape) {
-        const placement_shape& block_shape = shapes_[shape];
-        const u8 count = counts[shape];
-        const size_t off = group_bit[shape];
-        for (u8 i = 0; i < count; ++i) {
-            const int cell = cells[shape][i];
-            const u64 rest = occupied & ~block_shape.masks[static_cast<size_t>(cell)];
-            const placement_moves& moves = block_shape.moves[static_cast<size_t>(cell)];
-
-            // The trip count is constant for a given (shape, cell), so neither the
-            // count nor the legality of a direction is data dependent.
-            for (u8 move = 0; move < moves.count; ++move) {
-                const int target = moves.target[move];
-                // The current anchor is a legal placement, so an in-board move of
-                // one cell always fits; only the collision with the other blocks
-                // (and the walls, which are part of `occupied`) has to be tested.
-                if ((block_shape.masks[static_cast<size_t>(target)] & rest) != 0) {
-                    continue;
-                }
-
-                // Single-cell groups are the common case and need no sorted-group
-                // handling at all. The splice is repeated here on purpose: keeping the
-                // whole path branch-free for `count == 1` is ~5% of the generator.
-                if (count == 1) {
-                    if (bytes <= 8) {
-                        const u64 mask = ((u64{1} << 6) - 1) << off;
-                        const u64 moved = (word & ~mask) | (static_cast<u64>(target) << off);
-                        std::memcpy(moved_key, &moved, sizeof(moved));
-                    } else {
-                        const unsigned __int128 mask =
-                            ((static_cast<unsigned __int128>(1) << 6) - 1) << off;
-                        const unsigned __int128 moved =
-                            (wide & ~mask) | (static_cast<unsigned __int128>(target) << off);
-                        key_words words;
-                        words.lo = static_cast<u64>(moved);
-                        words.hi = static_cast<u64>(moved >> 64);
-                        store_key(words, bytes, moved_key);
-                    }
-                    callback(context, moved_key);
-                    continue;
-                }
-
-                // The group is already sorted and exactly one cell changes, so one
-                // element is removed and inserted in place instead of sorting.
-                int written = 0;
-                for (u8 k = 0; k < count; ++k) {
-                    if (k != i) {
-                        group[static_cast<size_t>(written++)] = cells[shape][k];
-                    }
-                }
-                int at = 0;
-                while (at < written && group[static_cast<size_t>(at)] < target) {
-                    ++at;
-                }
-                for (int k = written; k > at; --k) {
-                    group[static_cast<size_t>(k)] = group[static_cast<size_t>(k - 1)];
-                }
-                group[static_cast<size_t>(at)] = static_cast<u8>(target);
-
-                if (bytes <= 8) {
-                    u64 group_bits = 0;
-                    for (u8 k = 0; k < count; ++k) {
-                        group_bits |= u64(group[k]) << (6 * k);
-                    }
-                    // 6 * count <= 64 in this branch, so the mask cannot overflow.
-                    const u64 mask = ((u64{1} << (6 * count)) - 1) << off;
-                    const u64 moved = (word & ~mask) | (group_bits << off);
-                    std::memcpy(moved_key, &moved, sizeof(moved));
-                } else {
-                    unsigned __int128 group_bits = 0;
-                    for (u8 k = 0; k < count; ++k) {
-                        group_bits |= static_cast<unsigned __int128>(group[k]) << (6 * k);
-                    }
-                    const unsigned __int128 mask =
-                        ((static_cast<unsigned __int128>(1) << (6 * count)) - 1) << off;
-                    const unsigned __int128 moved = (wide & ~mask) | (group_bits << off);
-                    key_words words;
-                    words.lo = static_cast<u64>(moved);
-                    words.hi = static_cast<u64>(moved >> 64);
-                    store_key(words, bytes, moved_key);
-                }
-
-                callback(context, moved_key);
-            }
-        }
-    }
+    for_each_move(partition, key, [&](const u8* moved) { callback(context, moved); });
 }
 
 auto placement_space::is_goal(const u8* key) const -> bool
@@ -1263,7 +1047,8 @@ auto placement_space::is_goal(const u8* key) const -> bool
     return static_cast<int>(key[0] & 0x3f) == goal_cell_;
 }
 
-auto placement_space::to_puzzle(const placement_partition& partition, const u8* key) const -> puzzle
+auto placement_space::decode_blocks(const placement_partition& partition, const u8* key) const
+    -> std::array<u16, puzzle::MAX_BLOCKS>
 {
     std::array<std::array<u8, puzzle::MAX_BLOCKS>, MAX_SHAPES> cells{};
     std::array<u8, MAX_SHAPES> counts{};
@@ -1283,7 +1068,12 @@ auto placement_space::to_puzzle(const placement_partition& partition, const u8* 
                                  ((block_shape.height - 1) << 5) | (x << 8) | (y << 11));
         }
     }
+    return blocks;
+}
 
+auto placement_space::to_puzzle(const placement_partition& partition, const u8* key) const -> puzzle
+{
+    const std::array<u16, puzzle::MAX_BLOCKS> blocks = decode_blocks(partition, key);
     return puzzle(static_cast<u8>(width_), static_cast<u8>(height_), static_cast<u8>(goal_x_),
                   static_cast<u8>(goal_y_), restricted_, true, blocks,
                   layouts_.at(partition.wall_layout).mask);
@@ -1292,25 +1082,8 @@ auto placement_space::to_puzzle(const placement_partition& partition, const u8* 
 auto placement_space::state_repr(const placement_partition& partition, const u8* key) const
     -> std::array<u64, 4>
 {
-    std::array<std::array<u8, puzzle::MAX_BLOCKS>, MAX_SHAPES> cells{};
-    std::array<u8, MAX_SHAPES> counts{};
-    decode_key(partition, key, cells, counts);
-
-    std::array<u16, puzzle::MAX_BLOCKS> blocks{};
-    blocks.fill(0x8000);
-    size_t index = 0;
-    for (size_t shape = 0; shape < shapes_.size(); ++shape) {
-        const placement_shape& block_shape = shapes_[shape];
-        for (u8 i = 0; i < counts[shape]; ++i) {
-            const int cell = cells[shape][i];
-            const int x = cell % width_;
-            const int y = cell / width_;
-            blocks[index++] =
-                static_cast<u16>((shape == 0 ? 2 : 0) | ((block_shape.width - 1) << 2) |
-                                 ((block_shape.height - 1) << 5) | (x << 8) | (y << 11));
-        }
-    }
-    std::sort(blocks.begin(), blocks.end());
+    std::array<u16, puzzle::MAX_BLOCKS> blocks = decode_blocks(partition, key);
+    std::sort(blocks.begin(), blocks.begin() + static_cast<std::ptrdiff_t>(partition.blocks));
 
     const u16 meta = static_cast<u16>(((width_ - 1) << 7) | ((height_ - 1) << 10) | (goal_x_ << 1) |
                                       (goal_y_ << 4) | (restricted_ ? 1 : 0) | (1 << 13));

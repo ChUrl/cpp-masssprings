@@ -30,7 +30,8 @@ private:
     std::vector<std::uint64_t> states;
     boost::unordered_flat_map<std::uint64_t, size_t> indices;
     std::vector<std::uint64_t> powers;
-    std::vector<std::uint8_t> move_deltas;
+    std::vector<std::uint64_t> binary_press_masks;
+    std::vector<std::vector<int>> affected_cells;
     std::vector<int> allowed_cells;
 
 public:

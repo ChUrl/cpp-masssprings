@@ -11,6 +11,14 @@
 #include <raylib.h>
 #include <rlgl.h>
 
+struct gpu_positions_view
+{
+    unsigned int vbo_id = 0; // Shared GPU vec4 VBO (0 = use CPU masses vector)
+    size_t count = 0;
+    Vector3 current_pos = Vector3Zero();
+    bool has_current_pos = false;
+};
+
 class renderer
 {
 private:
@@ -31,6 +39,8 @@ private:
     unsigned int edge_vao_id = 0;
     unsigned int edge_position_vbo_id = 0;
     unsigned int edge_index_ebo_id = 0;
+    unsigned int bound_position_vbo_id = 0;
+    int bound_position_stride = 0;
     size_t edge_position_capacity = 0;
     size_t edge_index_capacity = 0;
     size_t edge_index_count = 0;
@@ -63,10 +73,6 @@ private:
     bool color_mark_solutions = false;
     bool color_mark_path = false;
     bool color_by_distance_cached = false;
-
-    // Per-node size only depends on the color category and the three size settings.
-    bool node_sizes_valid = false;
-    size_t size_mass_count = 0;
     float size_vertex_cached = -1.0f;
     float size_solution_cached = -1.0f;
     float size_visited_cached = -1.0f;
@@ -159,15 +165,18 @@ private:
     auto update_texture_sizes() -> void;
 
     auto ensure_edge_buffers(size_t mass_count, size_t index_count) -> void;
+    auto bind_position_vbo(unsigned int vbo_id, int stride) -> void;
     auto ensure_color_buffer(size_t count) -> void;
     auto ensure_size_buffer(size_t count) -> void;
-    auto draw_mass_springs(const std::vector<Vector3>& masses) -> void;
+    auto draw_mass_springs(const std::vector<Vector3>& masses, bool masses_updated,
+                           const gpu_positions_view& gpu_view) -> void;
     auto draw_board_pane() const -> void;
     auto draw_menu() const -> void;
     auto draw_textures(int fps, int ups, size_t mass_count, size_t spring_count) const -> void;
 
 public:
-    auto render(const std::vector<Vector3>& masses, int fps, int ups, size_t mass_count,
+    auto render(const std::vector<Vector3>& masses, bool masses_updated,
+                const gpu_positions_view& gpu_view, int fps, int ups, size_t mass_count,
                 size_t spring_count) -> void;
 };
 

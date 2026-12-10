@@ -1,0 +1,76 @@
+#version 430
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, binding = 0) readonly buffer Positions
+{
+    vec4 positions[];
+};
+
+layout(std430, binding = 1) buffer PartialBounds
+{
+    // First 256 entries: per-group min, next 256 entries: per-group max.
+    vec4 partials[];
+};
+
+layout(std430, binding = 2) writeonly buffer RootBounds
+{
+    // root_min.xyz = padded min; root_max.xyz = cubic padded max; root_max.w = cubic extent.
+    vec4 root_min;
+    vec4 root_max;
+};
+
+uniform int count;
+uniform int stage;
+uniform int blockCount;
+
+shared vec3 s_min[256];
+shared vec3 s_max[256];
+
+void main()
+{
+    const uint tid = gl_LocalInvocationID.x;
+
+    vec3 lo = vec3(3.402823466e+38);
+    vec3 hi = vec3(-3.402823466e+38);
+
+    if (stage == 0) {
+        const uint stride = gl_WorkGroupSize.x * gl_NumWorkGroups.x;
+        for (uint i = gl_GlobalInvocationID.x; i < uint(count); i += stride) {
+            const vec3 p = positions[i].xyz;
+            lo = min(lo, p);
+            hi = max(hi, p);
+        }
+    } else {
+        for (uint i = tid; i < uint(blockCount); i += 256u) {
+            lo = min(lo, partials[i].xyz);
+            hi = max(hi, partials[256u + i].xyz);
+        }
+    }
+
+    s_min[tid] = lo;
+    s_max[tid] = hi;
+    barrier();
+
+    for (uint offset = 128u; offset > 0u; offset >>= 1u) {
+        if (tid < offset) {
+            s_min[tid] = min(s_min[tid], s_min[tid + offset]);
+            s_max[tid] = max(s_max[tid], s_max[tid + offset]);
+        }
+        barrier();
+    }
+
+    if (tid == 0u) {
+        if (stage == 0) {
+            partials[gl_WorkGroupID.x] = vec4(s_min[0], 0.0);
+            partials[256u + gl_WorkGroupID.x] = vec4(s_max[0], 0.0);
+        } else {
+            const vec3 rmin = s_min[0] - vec3(1.0);
+            const vec3 rmax_raw = s_max[0] + vec3(1.0);
+            const vec3 diff = rmax_raw - rmin;
+            const float max_extent = max(diff.x, max(diff.y, diff.z));
+            root_min = vec4(rmin, 0.0);
+            root_max = vec4(rmin + vec3(max_extent), max_extent);
+        }
+    }
+}

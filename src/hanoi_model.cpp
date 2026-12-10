@@ -1,9 +1,34 @@
 #include "hanoi_model.hpp"
 
 #include <algorithm>
+#include <array>
 #include <format>
+#include <limits>
 #include <random>
 #include <stdexcept>
+
+namespace
+{
+constexpr std::uint32_t UNSEEN_HANOI = std::numeric_limits<std::uint32_t>::max();
+
+constexpr auto make_half_rank_table() -> std::array<std::uint16_t, 4096>
+{
+    std::array<std::uint16_t, 4096> table{};
+    for (unsigned int code = 0; code < 4096; ++code) {
+        unsigned int rank = 0;
+        unsigned int mult = 1;
+        for (unsigned int disk = 0; disk < 6; ++disk) {
+            const unsigned int peg = (code >> (2u * disk)) & 3u;
+            rank += (peg < 3u ? peg : 0u) * mult;
+            mult *= 3u;
+        }
+        table[code] = static_cast<std::uint16_t>(rank);
+    }
+    return table;
+}
+
+constexpr std::array<std::uint16_t, 4096> HANOI_HALF_RANK = make_half_rank_table();
+} // namespace
 
 hanoi_model::hanoi_model()
 {
@@ -26,8 +51,12 @@ auto hanoi_model::configure(const int disks, const int target_peg) -> void
 
     disk_count_ = disks;
     target_peg_ = target_peg;
+    rank_space_ = 1;
+    for (int i = 0; i < disks; ++i) {
+        rank_space_ *= 3;
+    }
     states.clear();
-    indices.clear();
+    rank_to_id.clear();
 }
 
 auto hanoi_model::disk_count() const -> int
@@ -52,9 +81,8 @@ auto hanoi_model::state_count() const -> size_t
 
 auto hanoi_model::memory_bytes() const -> size_t
 {
-    constexpr size_t entry_overhead = 32;
     return states.capacity() * sizeof(std::uint32_t) +
-        indices.size() * (sizeof(std::uint32_t) + sizeof(size_t) + entry_overhead);
+        rank_to_id.capacity() * sizeof(std::uint32_t);
 }
 
 auto hanoi_model::is_goal(const state_id id) const -> bool
@@ -104,7 +132,7 @@ auto hanoi_model::reset_to(const state_id id) -> state_id
 {
     const std::uint32_t state = code(id);
     states.clear();
-    indices.clear();
+    rank_to_id.clear();
     return find_or_insert(state);
 }
 
@@ -122,21 +150,26 @@ auto hanoi_model::explore(const state_id start, const state_id current, const th
     const std::uint32_t current_code = code(current);
 
     states.clear();
-    indices.clear();
+    states.reserve(rank_space_);
+    rank_to_id.assign(rank_space_, UNSEEN_HANOI);
 
-    const state_id start_id = insert_code(start_code).first;
+    const auto insert = [&](const std::uint32_t state) -> state_id
+    {
+        std::uint32_t& slot = rank_to_id[rank_code(state)];
+        if (slot == UNSEEN_HANOI) {
+            slot = static_cast<std::uint32_t>(states.size());
+            states.push_back(state);
+        }
+        return slot;
+    };
 
-    std::vector<state_id> queue;
-    queue.reserve(1u << 16);
-    queue.push_back(start_id);
-
+    const state_id start_id = insert(start_code);
     std::vector<spring> links;
-    links.reserve(1u << 17);
+    links.reserve(rank_space_ * 3 / 2);
 
-    size_t head = 0;
-    while (head < queue.size()) {
+    for (size_t head = 0; head < states.size(); ++head) {
         if (observer != nullptr && (head & 0xFFFu) == 0 &&
-            !observer->on_states_explored(queue.size())) {
+            !observer->on_states_explored(states.size())) {
             exploration_result result;
             result.links = std::move(links);
             result.start = start_id;
@@ -145,27 +178,18 @@ auto hanoi_model::explore(const state_id start, const state_id current, const th
             result.cancelled = true;
             return result;
         }
-
-        const state_id id = queue[head++];
-        const std::uint32_t state = states[id];
-
+        const std::uint32_t state = states[head];
         for_each_legal_move(state,
                             [&](const std::uint32_t next_state)
                             {
-                                const auto [next_id, inserted] = insert_code(next_state);
-                                if (inserted) {
-                                    queue.push_back(next_id);
-                                }
-
-                                if (id < next_id) {
-                                    links.emplace_back(id, next_id);
+                                const state_id next_id = insert(next_state);
+                                if (head < next_id) {
+                                    links.emplace_back(head, next_id);
                                 }
                             });
     }
 
-    // The current state is normally reached by the BFS. Inserting it again is harmless and keeps
-    // the model usable if a caller supplies a state outside the explored component.
-    const state_id current_id = insert_code(current_code).first;
+    const state_id current_id = insert(current_code);
 
     exploration_result result;
     result.links = std::move(links);
@@ -295,16 +319,24 @@ auto hanoi_model::with_peg(const std::uint32_t state, const int disk, const int 
         (static_cast<std::uint32_t>(peg_index) << (2u * static_cast<unsigned int>(disk)));
 }
 
+auto hanoi_model::rank_code(const std::uint32_t state) -> std::uint32_t
+{
+    return static_cast<std::uint32_t>(HANOI_HALF_RANK[state & 0xFFFu]) +
+        729u * static_cast<std::uint32_t>(HANOI_HALF_RANK[(state >> 12) & 0xFFFu]);
+}
+
 auto hanoi_model::insert_code(const std::uint32_t state) -> std::pair<state_id, bool>
 {
-    if (const auto it = indices.find(state); it != indices.end()) {
-        return {it->second, false};
+    if (rank_to_id.empty()) {
+        rank_to_id.assign(rank_space_, UNSEEN_HANOI);
     }
-
-    const state_id id = states.size();
+    std::uint32_t& slot = rank_to_id[rank_code(state)];
+    if (slot != UNSEEN_HANOI) {
+        return {slot, false};
+    }
+    slot = static_cast<std::uint32_t>(states.size());
     states.push_back(state);
-    indices.emplace(state, id);
-    return {id, true};
+    return {slot, true};
 }
 
 auto hanoi_model::state_string(const std::uint32_t state) const -> std::string

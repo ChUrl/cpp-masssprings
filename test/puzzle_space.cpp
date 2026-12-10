@@ -342,11 +342,9 @@ TEST_CASE("puzzle-space search reports progress and hardest states", "[puzzle_sp
     REQUIRE(progress.candidates_total.load() > 0);
     REQUIRE(progress.candidates_done.load() == progress.candidates_total.load());
     REQUIRE(progress.phase.load() == puzzle_space_phase::done);
-    REQUIRE(progress.probe_candidates.load() > 0);
-    REQUIRE(progress.probe_unique.load() > 0);
     REQUIRE(progress.unique_candidates.load() + progress.duplicate_candidates.load() ==
             progress.candidates_done.load());
-    REQUIRE(progress.cache_states.load() > 0);
+    REQUIRE(progress.clusters_found.load() == result.clusters.size());
     REQUIRE(progress.projected_peak_bytes.load() > 0);
 
     for (const puzzle_space_cluster& cluster : result.clusters) {
@@ -378,18 +376,6 @@ TEST_CASE("puzzle-space search can be cancelled before it starts", "[puzzle_spac
 
     REQUIRE(result.cancelled);
     REQUIRE(progress.phase.load() == puzzle_space_phase::cancelled);
-}
-
-TEST_CASE("cluster exploration reports its hardest state", "[puzzle_space]")
-{
-    const puzzle board = make_small_board();
-    const cluster_exploration exploration = board.get_cluster_id_and_solution();
-
-    REQUIRE(!exploration.cancelled);
-    REQUIRE(exploration.winnable);
-    REQUIRE(exploration.max_moves >= 0);
-    REQUIRE(!exploration.states.empty());
-    REQUIRE(std::ranges::find(exploration.states, exploration.hardest) != exploration.states.end());
 }
 
 TEST_CASE("puzzle-space stage slots pack the step and its permille progress", "[puzzle_space]")

@@ -25,7 +25,6 @@ struct block_hasher2;
 struct block_equal2;
 struct puzzle_hasher;
 struct state_space_result;
-struct cluster_exploration;
 class exploration_observer;
 
 /*
@@ -408,14 +407,6 @@ private:
     [[nodiscard]] inline auto set_goal_y(u8 target_y) const -> puzzle;
     [[nodiscard]] auto set_blocks(std::array<u16, MAX_BLOCKS> blocks) const -> puzzle;
 
-    // Recursive worker for place_block_set(). The inventory is flattened into a mutable
-    // count list once per top-level call, so the recursion does not allocate or copy a hash
-    // map at every branch.
-    template <typename F>
-    static auto place_block_set_flat(const puzzle& p, std::vector<std::pair<block, u8>>& counts,
-                                     u64 bitmap, u8 block_index, std::stop_token stop, F&& callback)
-        -> void;
-
 public:
     // Repr getters
     [[nodiscard]] auto unpack_meta() const -> std::tuple<u8, u8, u8, u8, bool, bool>;
@@ -427,7 +418,7 @@ public:
     [[nodiscard]] inline auto get_goal_y() const -> u8;
 
     // Util
-    [[nodiscard]] auto hash() const -> size_t;
+    [[nodiscard]] inline auto hash() const -> size_t;
     [[nodiscard]] auto string_repr() const -> std::string;
     [[nodiscard]] auto sorted_blocks() const -> puzzle;
     [[nodiscard]] static auto try_parse_string_repr(const std::string& string_repr)
@@ -508,25 +499,6 @@ public:
     explore_state_space_with_indices(threadpool thread_pool = std::nullopt,
                                      exploration_observer* observer = nullptr) const
         -> state_space_result;
-
-    // Puzzle space
-
-    // Determines to which cluster a puzzle belongs. Clusters are identified by the
-    // state with the numerically smallest binary representation.
-    [[nodiscard]] auto get_cluster_id_and_solution(exploration_observer* observer = nullptr) const
-        -> cluster_exploration;
-
-    static auto generate_block_sets(const puzzle& p, const blockset2& permitted_blocks,
-                                    block target_block, u8 max_blocks, std::stop_token stop = {})
-        -> std::vector<blockmap2<u8>>;
-
-    static auto generate_initial_puzzles(const puzzle& p, block target_block,
-                                         const std::tuple<u8, u8, u8, u8>& target_block_pos_range,
-                                         std::stop_token stop = {}) -> std::vector<puzzle>;
-
-    template <typename F>
-    static auto place_block_set(const puzzle& p, const blockmap2<u8>& set, u64 bitmap,
-                                u8 block_index, std::stop_token stop, F&& callback) -> void;
 };
 
 // Type aliases
@@ -574,6 +546,8 @@ struct block_equal2
 
 struct puzzle_hasher
 {
+    using is_avalanching = void;
+
     auto operator()(const puzzle& s) const noexcept -> size_t
     {
         return s.hash();
@@ -587,17 +561,6 @@ struct state_space_result
     std::vector<puzzle> states;
     std::vector<spring> links;
     puzzlemap<size_t> indices;
-    bool cancelled = false;
-};
-
-// Result of exploring one connected component of the sliding-block puzzle space.
-struct cluster_exploration
-{
-    puzzle cluster_id;
-    puzzle hardest;
-    std::vector<puzzle> states;
-    bool winnable = false;
-    int max_moves = 0;
     bool cancelled = false;
 };
 
@@ -841,6 +804,24 @@ inline auto puzzle::get_goal_y() const -> u8
     return get_bits(repr.cooked.meta, GOAL_Y_S, GOAL_Y_E);
 }
 
+inline auto puzzle::hash() const -> size_t
+{
+    constexpr u64 K0 = 0x9e3779b97f4a7c15ull;
+    constexpr u64 K1 = 0xbf58476d1ce4e5b9ull;
+    constexpr u64 K2 = 0x94d049bb133111ebull;
+    u64 h = (repr.raw[0] ^ K0) * K1;
+    h ^= (repr.raw[1] + K0) * K2;
+    h = (h ^ (h >> 32)) * K1;
+    h ^= (repr.raw[2] + K1) * K0;
+    h ^= (repr.raw[3] + K2) * K1;
+    h ^= (wall_mask_ + K0) * K2;
+    h ^= h >> 30;
+    h *= K1;
+    h ^= h >> 27;
+    h *= K2;
+    return static_cast<size_t>(h ^ (h >> 31));
+}
+
 INLINE inline auto puzzle::bitmap_clear_bit(u64& bitmap, const u8 w, const u8 x, const u8 y) -> void
 {
     set_bits(bitmap, y * w + x, y * w + x, 0u);
@@ -917,67 +898,47 @@ INLINE inline auto puzzle::bitmap_check_collision(const u64 bitmap, const block 
 
     switch (dir) {
     case nor: // Check the row above: (x...x+w-1, y-1)
-        for (int dx = 0; dx < w; ++dx) {
-            if (bitmap_get_bit(bitmap, width, x + dx, y - 1)) {
-                return true;
-            }
-        }
-        break;
+        return ((bitmap >> ((y - 1) * width + x)) & ((u64{1} << w) - 1)) != 0;
     case sou: // Check the row below: (x...x+w-1, y+h)
-        for (int dx = 0; dx < w; ++dx) {
-            if (bitmap_get_bit(bitmap, width, x + dx, y + h)) {
-                return true;
-            }
-        }
-        break;
+        return ((bitmap >> ((y + h) * width + x)) & ((u64{1} << w) - 1)) != 0;
     case wes: // Check the column left: (x-1, y...y+h-1)
         for (int dy = 0; dy < h; ++dy) {
-            if (bitmap_get_bit(bitmap, width, x - 1, y + dy)) {
+            if (((bitmap >> ((y + dy) * width + (x - 1))) & 1u) != 0) {
                 return true;
             }
         }
-        break;
+        return false;
     case eas: // Check the column right: (x+w, y...y+h-1)
         for (int dy = 0; dy < h; ++dy) {
-            if (bitmap_get_bit(bitmap, width, x + w, y + dy)) {
+            if (((bitmap >> ((y + dy) * width + (x + w))) & 1u) != 0) {
                 return true;
             }
         }
-        break;
+        return false;
     }
     return false;
 }
 
 INLINE inline auto puzzle::bitmap_find_first_empty(const u64 bitmap, int& x, int& y) const -> bool
 {
-    x = 0;
-    y = 0;
-
-    // Bitmap is empty of first slot is empty
-    if (bitmap_is_empty(bitmap) || !(bitmap & 1u)) {
-        return true;
-    }
-
-    // Bitmap is full
-    if (bitmap_is_full(bitmap)) {
+    const int width = get_width();
+    const int cells = width * get_height();
+    const u64 board_mask = cells >= 64 ? ~u64{0} : ((u64{1} << cells) - 1);
+    const u64 empty = (~bitmap) & board_mask;
+    if (empty == 0) {
+        x = 0;
+        y = 0;
         return false;
     }
 
-    // Find the next more significant empty bit (we know the first slot is full)
-    int ls_set = 0;
-    bool next_set = true;
-    while (next_set && ls_set < get_width() * get_height() - 1) {
-        next_set = bitmap & (1ul << (ls_set + 1));
-        ++ls_set;
-    }
-
-    x = ls_set % get_width();
-    y = ls_set / get_width();
+    const int first = std::countr_zero(empty);
+    x = first % width;
+    y = first / width;
     return true;
 }
 
-INLINE inline auto puzzle::try_move_block_at_fast(u64 bitmap, const u8 block_idx, const dir dir,
-                                                  const bool check_collision,
+INLINE inline auto puzzle::try_move_block_at_fast(const u64 bitmap, const u8 block_idx,
+                                                  const dir dir, const bool check_collision,
                                                   const int precomputed_dirs) const
     -> std::optional<puzzle>
 {
@@ -1021,12 +982,9 @@ INLINE inline auto puzzle::try_move_block_at_fast(u64 bitmap, const u8 block_idx
         break;
     }
 
-    // Check collisions
-    if (check_collision) {
-        bitmap_clear_block(bitmap, b);
-        if (bitmap_check_collision(bitmap, b, dir)) {
-            return std::nullopt;
-        }
+    // Check collisions on the adjacent strip outside b (no need to clear b from bitmap).
+    if (check_collision && bitmap_check_collision(bitmap, b, dir)) {
+        return std::nullopt;
     }
 
     // Replace block
@@ -1040,24 +998,19 @@ INLINE inline auto puzzle::try_move_block_at_fast(u64 bitmap, const u8 block_idx
 INLINE inline auto puzzle::sorted_replace(std::array<u16, MAX_BLOCKS> blocks, const u8 idx,
                                           const u16 new_val) -> std::array<u16, MAX_BLOCKS>
 {
-    // Remove old entry
-    for (u8 i = idx; i < MAX_BLOCKS - 1; ++i) {
-        blocks[i] = blocks[i + 1];
+    u8 pos = idx;
+    if (new_val > blocks[pos]) {
+        while (pos + 1 < MAX_BLOCKS && blocks[pos + 1] < new_val) {
+            blocks[pos] = blocks[pos + 1];
+            ++pos;
+        }
+    } else {
+        while (pos > 0 && blocks[pos - 1] > new_val) {
+            blocks[pos] = blocks[pos - 1];
+            --pos;
+        }
     }
-    blocks[MAX_BLOCKS - 1] = block::INVALID;
-
-    // Find insertion point for new_val
-    u8 insert_at = 0;
-    while (insert_at < MAX_BLOCKS && blocks[insert_at] < new_val) {
-        ++insert_at;
-    }
-
-    // Shift right and insert
-    for (u8 i = MAX_BLOCKS - 1; i > insert_at; --i) {
-        blocks[i] = blocks[i - 1];
-    }
-    blocks[insert_at] = new_val;
-
+    blocks[pos] = new_val;
     return blocks;
 }
 
@@ -1065,105 +1018,84 @@ template <typename F>
 // ReSharper disable once CppRedundantInlineSpecifier
 INLINE inline auto puzzle::for_each_adjacent(F&& callback) const -> void
 {
-    const u64 bitmap = blocks_bitmap();
+    const u16 meta = repr.cooked.meta;
+    const u8 width = get_width();
+    const u8 height = get_height();
     const bool r = get_restricted();
-    for (u8 idx = 0; idx < MAX_BLOCKS; idx++) {
-        const block b = block(repr.cooked.blocks[idx]);
-        if (!b.valid()) {
+
+    u64 bitmap = wall_mask_;
+    u8 count = 0;
+    for (; count < MAX_BLOCKS; ++count) {
+        const u16 raw = repr.cooked.blocks[count];
+        if ((raw & block::INVALID) != 0) {
             break;
         }
-        if (b.get_immovable()) {
-            continue;
+        const u8 x = (raw >> block::X_S) & 7u;
+        const u8 y = (raw >> block::Y_S) & 7u;
+        const u8 bw = ((raw >> block::WIDTH_S) & 7u) + 1u;
+        const u8 bh = ((raw >> block::HEIGHT_S) & 7u) + 1u;
+        const u64 row_mask = ((u64{1} << bw) - 1) << (y * width + x);
+        for (u8 dy = 0; dy < bh; ++dy) {
+            bitmap |= row_mask << (dy * width);
         }
-        const int dirs = r ? b.principal_dirs() : nor | eas | sou | wes;
-        for (const dir d : {nor, eas, sou, wes}) {
-            if (dirs & d) {
-                if (auto moved = try_move_block_at_fast(bitmap, idx, d, true, dirs)) {
-                    callback(*moved);
+    }
+
+    for (u8 idx = 0; idx < count; ++idx) {
+        const u16 raw = repr.cooked.blocks[idx];
+        if ((raw & 1u) != 0) {
+            continue; // immovable
+        }
+        const u8 x = (raw >> block::X_S) & 7u;
+        const u8 y = (raw >> block::Y_S) & 7u;
+        const u8 bw = ((raw >> block::WIDTH_S) & 7u) + 1u;
+        const u8 bh = ((raw >> block::HEIGHT_S) & 7u) + 1u;
+        const bool can_h = !r || bw >= bh;
+        const bool can_v = !r || bh >= bw;
+
+        if (can_v) {
+            const u64 row_bits = (u64{1} << bw) - 1;
+            if (y > 0 && ((bitmap >> ((y - 1) * width + x)) & row_bits) == 0) {
+                const auto moved =
+                    sorted_replace(repr.cooked.blocks, idx, static_cast<u16>(raw - (1u << block::Y_S)));
+                callback(puzzle(meta, moved, wall_mask_));
+            }
+            if (y + bh < height && ((bitmap >> ((y + bh) * width + x)) & row_bits) == 0) {
+                const auto moved =
+                    sorted_replace(repr.cooked.blocks, idx, static_cast<u16>(raw + (1u << block::Y_S)));
+                callback(puzzle(meta, moved, wall_mask_));
+            }
+        }
+        if (can_h) {
+            if (x > 0) {
+                bool blocked = false;
+                for (u8 dy = 0; dy < bh; ++dy) {
+                    if (((bitmap >> ((y + dy) * width + (x - 1))) & 1u) != 0) {
+                        blocked = true;
+                        break;
+                    }
+                }
+                if (!blocked) {
+                    const auto moved = sorted_replace(repr.cooked.blocks, idx,
+                                                      static_cast<u16>(raw - (1u << block::X_S)));
+                    callback(puzzle(meta, moved, wall_mask_));
+                }
+            }
+            if (x + bw < width) {
+                bool blocked = false;
+                for (u8 dy = 0; dy < bh; ++dy) {
+                    if (((bitmap >> ((y + dy) * width + (x + bw))) & 1u) != 0) {
+                        blocked = true;
+                        break;
+                    }
+                }
+                if (!blocked) {
+                    const auto moved = sorted_replace(repr.cooked.blocks, idx,
+                                                      static_cast<u16>(raw + (1u << block::X_S)));
+                    callback(puzzle(meta, moved, wall_mask_));
                 }
             }
         }
     }
-}
-
-// TODO: Work on a mutable set + bitmap. Do change, call subtree, then undo change after to reduce
-// copying
-template <typename F>
-auto puzzle::place_block_set(const puzzle& p, const blockmap2<u8>& set, const u64 bitmap,
-                             const u8 block_index, const std::stop_token stop, F&& callback) -> void
-{
-    // Flatten the inventory once. The previous implementation copied the whole
-    // boost::unordered_flat_map at every placement branch, which dominated both the counting
-    // and the exploration phase of the puzzle-space search.
-    std::vector<std::pair<block, u8>> counts;
-    counts.reserve(set.size());
-    for (const auto& [shape, count] : set) {
-        counts.emplace_back(shape, count);
-    }
-
-    place_block_set_flat(p, counts, bitmap, block_index, stop, std::forward<F>(callback));
-}
-
-template <typename F>
-auto puzzle::place_block_set_flat(const puzzle& p, std::vector<std::pair<block, u8>>& counts,
-                                  const u64 bitmap, const u8 block_index,
-                                  const std::stop_token stop, F&& callback) -> void
-{
-    if (stop.stop_requested()) {
-        return;
-    }
-
-    // All blocks placed. We don't need to check for max_blocks because block set generation does
-    bool blocks_remain = false;
-    for (const auto& [shape, count] : counts) {
-        (void)shape;
-        if (count > 0) {
-            blocks_remain = true;
-            break;
-        }
-    }
-    if (!blocks_remain) {
-        callback(p);
-        return;
-    }
-
-    int x, y;
-    if (!p.bitmap_find_first_empty(bitmap, x, y)) {
-        // No space remaining
-        callback(p);
-        return;
-    }
-
-    for (auto& [shape, count] : counts) {
-        // Already picked all of those blocks
-        if (count == 0) {
-            continue;
-        }
-
-        block b = shape;
-        b = b.set_x(static_cast<u8>(x));
-        b = b.set_y(static_cast<u8>(y));
-
-        // Place the next block and call the resulting subtree, then remove the block and continue
-        // here
-        if (!p.bitmap_check_collision(bitmap, b) && p.covers(b)) {
-            // We don't need to sort during puzzle generation, only after
-            std::array<u16, MAX_BLOCKS> blocks = p.repr.cooked.blocks;
-            blocks[block_index] = b.repr;
-            const puzzle next_p = puzzle(p.repr.cooked.meta, blocks, p.wall_mask_);
-
-            u64 next_bm = bitmap;
-            next_p.bitmap_set_block(next_bm, b);
-            --count;
-            place_block_set_flat(next_p, counts, next_bm, block_index + 1, stop, callback);
-            ++count;
-        }
-    }
-
-    // Create an empty cell and call the resulting subtree (without advancing the block index)
-    u64 next_bm = bitmap;
-    bitmap_set_bit(next_bm, p.get_width(), x, y);
-    place_block_set_flat(p, counts, next_bm, block_index, stop, callback);
 }
 
 #endif

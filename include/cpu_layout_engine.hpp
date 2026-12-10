@@ -6,8 +6,8 @@
 #include "memory_usage.hpp"
 #include "util.hpp"
 
+#include <array>
 #include <atomic>
-#include <condition_variable>
 #include <mutex>
 #include <queue>
 #include <raylib.h>
@@ -29,10 +29,16 @@ class cpu_layout_engine
         size_t b;
     };
 
+    struct bulk_add
+    {
+        size_t num_masses;
+        std::vector<spring> springs;
+    };
+
     struct clear_graph
     {};
 
-    using command = std::variant<add_mass, add_spring, clear_graph>;
+    using command = std::variant<add_mass, add_spring, bulk_add, clear_graph>;
 
     struct physics_state
     {
@@ -48,8 +54,6 @@ class cpu_layout_engine
 #else
         std::mutex data_mtx;
 #endif
-        std::condition_variable_any data_ready_cnd;
-        std::condition_variable_any data_consumed_cnd;
         Vector3 mass_center = Vector3Zero();
         int ups = 0;
         size_t mass_count = 0;              // For debug
@@ -62,13 +66,25 @@ class cpu_layout_engine
         size_t tree_nodes = 0;              // For debug: nodes in the last built tree
         size_t tree_children = 0;           // For debug: child entries in the last built tree
         std::array<float, 6> tree_stages{}; // For debug: bbox/morton/sort/leaves/levels/flatten
-        float spring_ms = 0.0f;             // For debug: spring forces
-        float repulsion_ms = 0.0f;          // For debug: clear + springs + Barnes-Hut
+        float spring_ms = 0.0f;             // For debug: constraint solve
+        float repulsion_ms = 0.0f;          // For debug: springs + Barnes-Hut
         float gpu_step_ms = 0.0f;           // For debug: full GPU step upload/dispatch/readback
         float integrate_ms = 0.0f;          // For debug: integration
-        std::vector<Vector3> masses;        // Read by renderer
+        std::vector<Vector3> masses;        // Non-blocking CPU mailbox read by renderer
         bool data_ready = false;
-        bool data_consumed = true;
+
+        // Zero-copy GPU position VBO handoff (shared GL context).
+        unsigned int gpu_vbo_id = 0;
+        size_t gpu_vbo_count = 0;
+        void* gpu_vbo_fence = nullptr; // GLsync signaled when gpu_vbo_id is ready to draw
+        bool gpu_vbo_ready = false;
+        unsigned int renderer_vbo_id = 0; // VBO currently bound by the render thread
+        Vector3 current_mass_pos = Vector3Zero();
+        bool has_current_mass_pos = false;
+
+        // Atomic inputs from main thread for GPU staging / lazy CPU readback.
+        std::atomic<size_t> current_index{0};
+        std::atomic<bool> need_cpu_positions{false};
 
         std::atomic<bool> running{true};
 
@@ -83,7 +99,6 @@ class cpu_layout_engine
 private:
     threadpool thread_pool;
     gpu_context* gpu = nullptr;
-    gpu_context* tree_gpu = nullptr;
     std::thread physics;
 
 public:
@@ -91,9 +106,9 @@ public:
 
 public:
     explicit cpu_layout_engine(const threadpool _thread_pool = std::nullopt,
-                               gpu_context* _gpu = nullptr, gpu_context* _tree_gpu = nullptr)
-        : thread_pool(_thread_pool), gpu(_gpu), tree_gpu(_tree_gpu),
-          physics(physics_thread, std::ref(state), std::ref(thread_pool), _gpu, _tree_gpu)
+                               gpu_context* _gpu = nullptr)
+        : thread_pool(_thread_pool), gpu(_gpu),
+          physics(physics_thread, std::ref(state), thread_pool, _gpu)
     {}
 
     NO_COPY_NO_MOVE(cpu_layout_engine);
@@ -101,16 +116,14 @@ public:
     ~cpu_layout_engine()
     {
         state.running = false;
-        state.data_ready_cnd.notify_all();
-        state.data_consumed_cnd.notify_all();
         physics.join();
     }
 
 private:
     static auto set_octree_pool_thread_name(size_t idx) -> void;
 
-    static auto physics_thread(physics_state& state, threadpool thread_pool, gpu_context* gpu,
-                               gpu_context* tree_gpu) -> void;
+    static auto physics_thread(physics_state& state, threadpool thread_pool, gpu_context* gpu)
+        -> void;
 
 public:
     [[nodiscard]] auto get_thread_pool() const -> threadpool
