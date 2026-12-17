@@ -384,7 +384,7 @@ rec {
             mkdir -p $out/share/applications
             cat <<INI > $out/share/applications/${pname}.desktop
             [Desktop Entry]
-            Terminal=true
+            Terminal=false
             Name=PuzzleSpaces
             Exec=$out/bin/${pname} %f
             Type=Application
